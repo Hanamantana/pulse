@@ -1,0 +1,85 @@
+# syntax=docker/dockerfile:1
+
+FROM debian:trixie-slim AS builder
+
+ARG BLOOD_VERSION=0.0.22
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates clang curl git libc6-dev lld \
+ && rm -rf /var/lib/apt/lists/*
+
+# Official Blood installer verifies release SHA256SUMS.txt.
+RUN curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" -o /tmp/install.sh \
+ && sh /tmp/install.sh --version "${BLOOD_VERSION}" --root /opt/blood \
+ && rm /tmp/install.sh
+
+ENV PATH=/opt/blood/bin:$PATH \
+    BLOOD_HOME=/opt/blood
+
+WORKDIR /src
+
+COPY package.blood package.lock ./
+RUN blood pkg fetch
+
+COPY src ./src
+COPY templates ./templates
+
+# BLOOD_CPU=generic keeps the binary portable across older x86-64 hosts.
+RUN BLOOD_CPU=generic blood build --release --opt 3 --lto thin -o /out/pulse
+
+RUN find templates -type d -exec chmod 0755 {} + \
+ && find templates -type f -exec chmod 0644 {} +
+
+# Fetches Xray binary for the built-in prober (only built for the `full` target).
+# Override XRAY_DOWNLOAD_URL to bundle a custom Xray-compatible core or fork.
+FROM debian:trixie-slim AS xray-fetcher
+
+ARG TARGETARCH
+ARG XRAY_VERSION=v26.12.22
+ARG XRAY_DOWNLOAD_URL=""
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl unzip \
+ && rm -rf /var/lib/apt/lists/*
+
+RUN set -eu; \
+    arch="${TARGETARCH:-amd64}"; \
+    case "$arch" in \
+      amd64) asset="Xray-linux-64.zip" ;; \
+      arm64) asset="Xray-linux-arm64-v8a.zip" ;; \
+      *) echo "unsupported arch: $arch" >&2; exit 1 ;; \
+    esac; \
+    url="${XRAY_DOWNLOAD_URL:-https://github.com/XTLS/Xray-core/releases/download/${XRAY_VERSION}/${asset}}"; \
+    curl -fsSL "$url" -o /tmp/xray.dl; \
+    if head -c 2 /tmp/xray.dl | grep -q 'PK'; then \
+      unzip -q -o /tmp/xray.dl xray -d /out; \
+    else \
+      mkdir -p /out && mv /tmp/xray.dl /out/xray; \
+    fi; \
+    chmod 0755 /out/xray; \
+    rm -f /tmp/xray.dl
+
+# Slim distroless runtime: pure pulse without Xray (~44 MB).
+# Build with: docker build --target slim -t pulse:slim .
+FROM gcr.io/distroless/base-debian13 AS slim
+
+COPY --from=builder /out/pulse /app/pulse
+COPY --from=builder /src/templates /app/templates
+
+WORKDIR /app
+
+ENV LISTEN_ADDR=0.0.0.0:4000
+
+USER 1000
+
+EXPOSE 4000
+
+ENTRYPOINT ["/app/pulse"]
+
+# Default full distroless runtime: pulse + bundled Xray for `checker: builtin`.
+# Zero temp files on disk (config piped via `xray run -c stdin:`), keeps `read_only: true`.
+FROM slim AS full
+
+COPY --from=xray-fetcher /out/xray /usr/local/bin/xray
+
+ENV XRAY_BIN=/usr/local/bin/xray

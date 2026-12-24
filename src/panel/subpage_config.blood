@@ -1,0 +1,226 @@
+namespace panel;
+
+pub struct SubPageButton {
+    pub text: str,
+    pub link: str,
+    pub kind: str,
+}
+
+pub struct SubPageBlock {
+    pub title: str,
+    pub description: str,
+    pub buttons: Vec<SubPageButton>,
+}
+
+pub struct SubPageAppDef {
+    pub name: str,
+    pub featured: bool,
+    pub blocks: Vec<SubPageBlock>,
+}
+
+pub struct SubPagePlatform {
+    pub id: str,
+    pub display_name: str,
+    pub apps: Vec<SubPageAppDef>,
+}
+
+pub struct ParsedSubpageConfig {
+    pub title: str,
+    pub logo_url: str,
+    pub support_url: str,
+    pub meta_title: str,
+    pub meta_description: str,
+    pub hide_get_link: bool,
+    pub show_connection_keys: bool,
+    pub platforms: Vec<SubPagePlatform>,
+    pub tv_enabled: bool,
+}
+
+pub fn subpage_config_has_happ_tv(raw_json: [u8]) -> bool {
+    let text = std.text.from_utf8_slice(raw_json) catch { std.Malformed { .. } => return false }
+    netutil.contains_ascii_ci(text, "{{happ_code}}") || netutil.contains_ascii_ci(text, "sendtv") || netutil.contains_ascii_ci(text, "happ://")
+}
+
+priv fn pick_localized(v: Option<view codec.JsonVal>, primary_locale: str) -> str {
+    match v {
+        .Some(.Str(s)) => s.clone(),
+        .Some(.Obj(fs)) => {
+            if !primary_locale.is_empty() {
+                if codec.json_obj_get_str(fs.view_of(), primary_locale) is .Some(s) {
+                    if !s.is_empty() { return s }
+                }
+            }
+            if codec.json_obj_get_str(fs.view_of(), "ru") is .Some(s) {
+                if !s.is_empty() { return s }
+            }
+            if codec.json_obj_get_str(fs.view_of(), "en") is .Some(s) {
+                if !s.is_empty() { return s }
+            }
+            for f in fs {
+                if f.value is .Str(s) {
+                    if !s.is_empty() { return s.clone() }
+                }
+            }
+            ""
+        },
+        _ => "",
+    }
+}
+
+priv fn parse_bool_field(fs: [codec.JsonField], key: str, fallback: bool) -> bool {
+    match codec.json_obj_get(fs, key) {
+        .Some(.Bool(b)) => b,
+        _ => fallback,
+    }
+}
+
+priv fn empty_subpage_config(tv_on: bool) -> ParsedSubpageConfig {
+    ParsedSubpageConfig {
+        title: "",
+        logo_url: "",
+        support_url: "",
+        meta_title: "",
+        meta_description: "",
+        hide_get_link: false,
+        show_connection_keys: false,
+        platforms: [],
+        tv_enabled: tv_on,
+    }
+}
+
+priv fn default_platform_label(id: str) -> str {
+    if id == "ios" { return "iOS" }
+    if id == "android" { return "Android" }
+    if id == "macos" { return "macOS" }
+    if id == "windows" { return "Windows" }
+    if id == "linux" { return "Linux" }
+    if id == "appleTV" { return "Apple TV" }
+    if id == "androidTV" { return "Android TV" }
+    id.clone()
+}
+
+pub fn parse_subpage_config_templates(raw_json: [u8]) -> ParsedSubpageConfig {
+    let tv_on = subpage_config_has_happ_tv(raw_json)
+    let doc = codec.json_parse(raw_json) catch { _ => return empty_subpage_config(tv_on) }
+    let .Obj(top) = doc else { return empty_subpage_config(tv_on) }
+    let resp_v = codec.json_obj_get(top.view_of(), "response") ?? codec.JsonVal.Obj(top.clone())
+    let .Obj(rf) = resp_v else { return empty_subpage_config(tv_on) }
+    let cfg_v = codec.json_obj_get(rf.view_of(), "config") ?? codec.JsonVal.Obj(rf.clone())
+    let .Obj(cf) = cfg_v else { return empty_subpage_config(tv_on) }
+
+    let primary_locale = "ru"
+    if codec.json_obj_get(cf.view_of(), "locales") is .Some(.Arr(locs)) {
+        if locs.len() > 0u64 {
+            if locs[0u64] is .Str(l0) {
+                if !l0.is_empty() { primary_locale = l0.clone() }
+            }
+        }
+    }
+
+    let title = ""
+    let logo_url = ""
+    let support_url = ""
+    if codec.json_obj_get(cf.view_of(), "brandingSettings") is .Some(.Obj(bf)) {
+        title = codec.json_obj_get_str(bf.view_of(), "title") ?? ""
+        logo_url = codec.json_obj_get_str(bf.view_of(), "logoUrl") ?? ""
+        support_url = codec.json_obj_get_str(bf.view_of(), "supportUrl") ?? ""
+    }
+    if title.is_empty() {
+        if codec.json_obj_get(cf.view_of(), "branding") is .Some(.Obj(bf2)) {
+            title = codec.json_obj_get_str(bf2.view_of(), "title") ?? ""
+            if logo_url.is_empty() { logo_url = codec.json_obj_get_str(bf2.view_of(), "logoUrl") ?? "" }
+            if support_url.is_empty() { support_url = codec.json_obj_get_str(bf2.view_of(), "supportUrl") ?? "" }
+        }
+    }
+
+    let meta_title = ""
+    let meta_description = ""
+    let hide_get_link = false
+    let show_connection_keys = false
+    if codec.json_obj_get(cf.view_of(), "baseSettings") is .Some(.Obj(bsf)) {
+        meta_title = codec.json_obj_get_str(bsf.view_of(), "metaTitle") ?? ""
+        meta_description = codec.json_obj_get_str(bsf.view_of(), "metaDescription") ?? ""
+        hide_get_link = parse_bool_field(bsf.view_of(), "hideGetLinkButton", false)
+        show_connection_keys = parse_bool_field(bsf.view_of(), "showConnectionKeys", false)
+    }
+
+    let platforms: Vec<SubPagePlatform> = []
+    if codec.json_obj_get(cf.view_of(), "platforms") is .Some(.Obj(pf)) {
+        let pnames: Vec<str> = ["ios", "android", "macos", "windows", "linux", "appleTV", "androidTV"]
+        for pname in pnames {
+            if codec.json_obj_get(pf.view_of(), pname) is .Some(.Obj(pobj)) {
+                let dname = pick_localized(codec.json_obj_get(pobj.view_of(), "displayName"), primary_locale)
+                if dname.is_empty() { dname = default_platform_label(pname) }
+
+                let apps: Vec<SubPageAppDef> = []
+                if codec.json_obj_get(pobj.view_of(), "apps") is .Some(.Arr(alist)) {
+                    for aitem in alist {
+                        if aitem is .Obj(af) {
+                            let aname = codec.json_obj_get_str(af.view_of(), "name") ?? ""
+                            if aname.is_empty() { continue }
+                            let featured = parse_bool_field(af.view_of(), "isFeatured", false)
+
+                            let blocks: Vec<SubPageBlock> = []
+                            if codec.json_obj_get(af.view_of(), "blocks") is .Some(.Arr(blist)) {
+                                for bitem in blist {
+                                    if bitem is .Obj(bf) {
+                                        let btitle = pick_localized(codec.json_obj_get(bf.view_of(), "title"), primary_locale)
+                                        let bdesc = pick_localized(codec.json_obj_get(bf.view_of(), "description"), primary_locale)
+                                        let buttons: Vec<SubPageButton> = []
+                                        if codec.json_obj_get(bf.view_of(), "buttons") is .Some(.Arr(btns)) {
+                                            for btn_item in btns {
+                                                if btn_item is .Obj(btf) {
+                                                    let btext = pick_localized(codec.json_obj_get(btf.view_of(), "text"), primary_locale)
+                                                    let blink = codec.json_obj_get_str(btf.view_of(), "link") ?? ""
+                                                    let bkind = codec.json_obj_get_str(btf.view_of(), "type") ?? "external"
+                                                    if !btext.is_empty() && !blink.is_empty() {
+                                                        buttons.push(SubPageButton {
+                                                            text: btext,
+                                                            link: blink,
+                                                            kind: bkind,
+                                                        })
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if !btitle.is_empty() || !bdesc.is_empty() || buttons.len() > 0u64 {
+                                            blocks.push(SubPageBlock {
+                                                title: btitle,
+                                                description: bdesc,
+                                                buttons: buttons,
+                                            })
+                                        }
+                                    }
+                                }
+                            }
+                            apps.push(SubPageAppDef {
+                                name: aname,
+                                featured: featured,
+                                blocks: blocks,
+                            })
+                        }
+                    }
+                }
+                if apps.len() > 0u64 {
+                    platforms.push(SubPagePlatform {
+                        id: pname.clone(),
+                        display_name: dname,
+                        apps: apps,
+                    })
+                }
+            }
+        }
+    }
+
+    ParsedSubpageConfig {
+        title: title,
+        logo_url: logo_url,
+        support_url: support_url,
+        meta_title: meta_title,
+        meta_description: meta_description,
+        hide_get_link: hide_get_link,
+        show_connection_keys: show_connection_keys,
+        platforms: platforms,
+        tv_enabled: tv_on,
+    }
+}

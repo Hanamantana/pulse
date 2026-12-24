@@ -1,0 +1,839 @@
+namespace injector;
+
+@derive(std.Eq, std.Show)
+pub struct InjectorError {
+    pub message: str,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum SourceKind {
+    UriFeed,
+    StaticUris,
+    Raw,
+    SubUrl,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum MountMode {
+    ReplaceHost,
+    Append,
+}
+
+pub enum TrustAction {
+    UseSource(str),
+    Drop,
+    Keep,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum XrayStrategy {
+    PrependOutbounds,
+    ReplaceOutbounds,
+    AppendProfile,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum MihomoGroupMode {
+    UrlTest,
+    Fallback,
+    Select,
+    Inline,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum SingBoxGroupMode {
+    UrlTest,
+    Selector,
+    Inline,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum CheckerMode {
+    None,
+    External,
+    Builtin,
+}
+
+pub struct BuiltinCheckSpec {
+    pub interval_secs: u64,
+    pub timeout_ms: u64,
+    pub url: str,
+    pub expected_status: u16,
+    pub concurrency: u64,
+    pub max_latency_ms: u64,
+    pub sort_by_latency: bool,
+    pub fail_open: bool,
+}
+
+pub fn BuiltinCheckSpec.default() -> BuiltinCheckSpec {
+    BuiltinCheckSpec {
+        interval_secs: 20u64,
+        timeout_ms: 5_000u64,
+        url: "https://connectivitycheck.gstatic.com/generate_204",
+        expected_status: 204u16,
+        concurrency: 12u64,
+        max_latency_ms: 0u64,
+        sort_by_latency: true,
+        fail_open: true,
+    }
+}
+
+pub struct SourceSpec {
+    pub name: str,
+    pub kind: SourceKind,
+    pub cache_key: str,
+    pub url: str,
+    pub file: str,
+    pub proxy_url: str,
+    pub refresh_secs: u64,
+    pub max_nodes: u64,
+    pub tag_prefix: str,
+    pub subnets_file: str,
+    pub exclude_transports: Vec<str>,
+    pub checker_mode: CheckerMode,
+    pub checker_url: str,
+    pub checker_auth: str,
+    pub builtin_check: BuiltinCheckSpec,
+    pub allowed_subnets: Vec<netutil.Cidr>,
+    pub static_payload: Option<SourcePayload>,
+}
+
+pub struct XrayTargetSpec {
+    pub strategy: XrayStrategy,
+    pub template_host: str,
+    pub remarks: str,
+}
+
+pub struct MihomoTargetSpec {
+    pub group_mode: MihomoGroupMode,
+    pub hidden: bool,
+    pub url: str,
+    pub interval: u64,
+    pub tolerance: u64,
+    pub layout: config.MihomoLayout,
+}
+
+pub struct SingBoxTargetSpec {
+    pub group_mode: SingBoxGroupMode,
+    pub url: str,
+    pub interval: str,
+}
+
+pub struct UriTargetSpec {
+    pub enabled: bool,
+    pub tag_prefix: str,
+}
+
+pub struct HostMountSpec {
+    pub name: str,
+    pub aliases: Vec<str>,
+    pub mode: MountMode,
+    pub squad_uuid: str,
+    pub min_trust_level: i64,
+    pub below_min_action: TrustAction,
+    pub by_trust: Vec<(str, TrustAction)>,
+    pub default_action: TrustAction,
+    pub xray: XrayTargetSpec,
+    pub mihomo: MihomoTargetSpec,
+    pub singbox: SingBoxTargetSpec,
+    pub uri: UriTargetSpec,
+}
+
+pub struct InjectorSpec {
+    pub sources: Vec<SourceSpec>,
+    pub hosts: Vec<HostMountSpec>,
+    pub needed_squads: Vec<str>,
+    pub needs_trust: bool,
+    pub has_append_mounts: bool,
+    pub has_uri_mounts: bool,
+    pub has_builtin_checker: bool,
+}
+
+pub fn InjectorSpec.empty() -> InjectorSpec {
+    InjectorSpec {
+        sources: [],
+        hosts: [],
+        needed_squads: [],
+        needs_trust: false,
+        has_append_mounts: false,
+        has_uri_mounts: false,
+        has_builtin_checker: false,
+    }
+}
+
+pub fn InjectorSpec.is_empty(spec: InjectorSpec) -> bool {
+    spec.hosts.len() == 0u64
+}
+
+pub fn InjectorSpec.find_source(spec: InjectorSpec, name: str) -> Option<SourceSpec> {
+    for s in spec.sources {
+        if s.name == name {
+            return .Some(s.clone())
+        }
+    }
+    .None
+}
+
+pub fn HostMountSpec.resolve_action(mount: HostMountSpec, trust_code: str, trust_level: i64) -> TrustAction {
+    if mount.min_trust_level > 0i64 && trust_level < mount.min_trust_level {
+        return mount.below_min_action.clone()
+    }
+    if !trust_code.is_empty() {
+        for pair in mount.by_trust {
+            if netutil.ascii_eq_ignore_case(pair.0, trust_code) {
+                return pair.1.clone()
+            }
+        }
+    }
+    mount.default_action.clone()
+}
+
+pub fn HostMountSpec.matches_host_name(mount: HostMountSpec, candidate: str) -> bool {
+    if candidate.is_empty() {
+        return false
+    }
+    if netutil.ascii_eq_ignore_case(mount.name, candidate) {
+        return true
+    }
+    for al in mount.aliases {
+        if !al.is_empty() && netutil.ascii_eq_ignore_case(al, candidate) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_trust_action_str(raw: str) -> TrustAction {
+    let t = raw.trim()
+    if t.is_empty() || netutil.ascii_eq_ignore_case(t, "keep") {
+        return TrustAction.Keep
+    }
+    if netutil.ascii_eq_ignore_case(t, "drop") || netutil.ascii_eq_ignore_case(t, "hide") || netutil.ascii_eq_ignore_case(t, "remove") {
+        return TrustAction.Drop
+    }
+    TrustAction.UseSource(t)
+}
+
+priv fn parse_trust_action_val(v: codec.JsonVal) -> TrustAction {
+    match v {
+        .Str(s) => parse_trust_action_str(s),
+        .Obj(fs) => {
+            if codec.json_obj_get_str(fs.view_of(), "action") is .Some(act) {
+                return parse_trust_action_str(act)
+            }
+            if codec.json_obj_get_str(fs.view_of(), "source") is .Some(src) {
+                return parse_trust_action_str(src)
+            }
+            TrustAction.Keep
+        },
+        _ => TrustAction.Keep,
+    }
+}
+
+priv fn parse_str_array(v: Option<view codec.JsonVal>) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .Some(.Arr(arr)) {
+        for item in arr {
+            if item is .Str(s) {
+                let t = s.trim()
+                if !t.is_empty() {
+                    out.push(t)
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn parse_duration_secs(v: Option<view codec.JsonVal>, fallback: u64) -> u64 {
+    let .Some(val) = v else { return fallback }
+    match val {
+        .Num(s) => std.num.parse_u64(s) catch { _ => fallback },
+        .Str(s) => {
+            let t = netutil.ascii_lower(s.trim())
+            if t.is_empty() { return fallback }
+            let raw = std.bytes.of_str(t)
+            let last = raw[raw.len() - 1u64]
+            if last == 'h' || last == 'm' || last == 's' {
+                let num_s = std.text.from_utf8_slice(raw.view_of()[0u64..raw.len() - 1u64]) catch { std.Malformed { .. } => return fallback }
+                let n = std.num.parse_u64(num_s) catch { _ => return fallback }
+                if last == 'h' { return n * 3600u64 }
+                if last == 'm' { return n * 60u64 }
+                return n
+            }
+            std.num.parse_u64(t) catch { _ => fallback }
+        },
+        _ => fallback,
+    }
+}
+
+priv fn parse_duration_ms(v: Option<view codec.JsonVal>, fallback: u64) -> u64 {
+    let .Some(val) = v else { return fallback }
+    match val {
+        .Num(s) => std.num.parse_u64(s) catch { _ => fallback },
+        .Str(s) => {
+            let t = netutil.ascii_lower(s.trim())
+            if t.is_empty() { return fallback }
+            if t.ends_with("ms") && t.len() > 2u64 {
+                let raw = std.bytes.of_str(t)
+                let num_s = std.text.from_utf8_slice(raw.view_of()[0u64..raw.len() - 2u64]) catch { std.Malformed { .. } => return fallback }
+                return std.num.parse_u64(num_s) catch { _ => fallback }
+            }
+            let raw = std.bytes.of_str(t)
+            let last = raw[raw.len() - 1u64]
+            if last == 's' || last == 'm' || last == 'h' {
+                let num_s = std.text.from_utf8_slice(raw.view_of()[0u64..raw.len() - 1u64]) catch { std.Malformed { .. } => return fallback }
+                let n = std.num.parse_u64(num_s) catch { _ => return fallback }
+                if last == 's' { return n * 1000u64 }
+                if last == 'm' { return n * 60_000u64 }
+                if last == 'h' { return n * 3_600_000u64 }
+            }
+            std.num.parse_u64(t) catch { _ => fallback }
+        },
+        _ => fallback,
+    }
+}
+
+priv fn parse_json_i64_opt(v: Option<view codec.JsonVal>, fallback: i64) -> i64 {
+    let .Some(val) = v else { return fallback }
+    match val {
+        .Num(s) => std.num.parse_i64(s) catch { _ => fallback },
+        .Str(s) => std.num.parse_i64(s.trim()) catch { _ => fallback },
+        _ => fallback,
+    }
+}
+
+priv fn parse_json_bool_opt(v: Option<view codec.JsonVal>, fallback: bool) -> bool {
+    let .Some(val) = v else { return fallback }
+    match val {
+        .Bool(b) => b,
+        .Str(s) => {
+            let l = netutil.ascii_lower(s.trim())
+            if l == "true" || l == "1" || l == "yes" { return true }
+            if l == "false" || l == "0" || l == "no" { return false }
+            fallback
+        },
+        _ => fallback,
+    }
+}
+
+priv fn build_raw_payload(sf: [codec.JsonField]) -> SourcePayload {
+    let xray_obs: Vec<codec.JsonVal> = []
+    if codec.json_obj_get(sf, "xray") is .Some(.Arr(arr)) {
+        for item in arr {
+            if item is .Obj(_) {
+                xray_obs.push(codec.JsonVal.Raw(codec.json_stringify_str(item)))
+            }
+        }
+    }
+
+    let sb_obs: Vec<codec.JsonVal> = []
+    let sb_tags: Vec<str> = []
+    let sb_idx: u64 = 1u64
+    if codec.json_obj_get(sf, "singbox") is .Some(.Arr(arr)) {
+        for item in arr {
+            if item is .Obj(of) {
+                let tag = codec.json_obj_get_str(of.view_of(), "tag") ?? "raw-sb-${sb_idx}"
+                sb_obs.push(codec.JsonVal.Raw(codec.json_stringify_str(item)))
+                sb_tags.push(tag)
+                sb_idx += 1u64
+            }
+        }
+    }
+
+    let mh_proxies: Vec<codec.JsonVal> = []
+    let mh_names: Vec<codec.JsonVal> = []
+    let mh_idx: u64 = 1u64
+    if codec.json_obj_get(sf, "mihomo") is .Some(.Arr(arr)) {
+        for item in arr {
+            if item is .Obj(of) {
+                let nm = codec.json_obj_get_str(of.view_of(), "name") ?? "raw-mh-${mh_idx}"
+                mh_proxies.push(codec.JsonVal.Raw(codec.json_stringify_str(item)))
+                mh_names.push(codec.JsonVal.Str(nm))
+                mh_idx += 1u64
+            }
+        }
+    }
+
+    let uris = parse_str_array(codec.json_obj_get(sf, "uris"))
+    SourcePayload {
+        xray_outbounds: xray_obs,
+        singbox_outbounds: sb_obs,
+        singbox_tags: sb_tags,
+        mihomo_proxies: mh_proxies,
+        mihomo_names: mh_names,
+        uris: uris,
+    }
+}
+
+priv fn parse_mihomo_layout_val(v: Option<view codec.JsonVal>) -> config.MihomoLayout {
+    let empty = config.MihomoLayout { insertions: [], bridge: .None }
+    let .Some(.Obj(lf)) = v else { return empty }
+    let ins: Vec<config.MihomoInsertion> = []
+    if codec.json_obj_get(lf.view_of(), "insertions") is .Some(.Arr(arr)) {
+        for item in arr {
+            if item is .Obj(ifields) {
+                let g = codec.json_obj_get_str(ifields.view_of(), "group") ?? ""
+                let a = codec.json_obj_get_str(ifields.view_of(), "after") ?? ""
+                if !g.is_empty() {
+                    ins.push(config.MihomoInsertion { group: g, after: a })
+                }
+            }
+        }
+    }
+    let br: Option<config.MihomoBridge> = if codec.json_obj_get(lf.view_of(), "bridge") is .Some(.Obj(bf)) {
+        let g = codec.json_obj_get_str(bf.view_of(), "group") ?? ""
+        let a = codec.json_obj_get_str(bf.view_of(), "after") ?? ""
+        if !g.is_empty() { .Some(config.MihomoBridge { group: g, after: a }) } else { .None }
+    } else {
+        .None
+    }
+    config.MihomoLayout { insertions: ins, bridge: br }
+}
+
+priv fn parse_source_entry(name: str, sf: [codec.JsonField]) -> SourceSpec needs { std.sys.Fs } fails { InjectorError } {
+    let typ = netutil.ascii_lower(codec.json_obj_get_str(sf, "type") ?? "uri_feed")
+    let kind: SourceKind = if typ == "uri_feed" || typ == "vless_feed" || typ == "feed" {
+        SourceKind.UriFeed
+    } else if typ == "static_uris" || typ == "uris" || typ == "static" {
+        SourceKind.StaticUris
+    } else if typ == "raw" {
+        SourceKind.Raw
+    } else if typ == "sub_url" || typ == "subscription" || typ == "sub" {
+        SourceKind.SubUrl
+    } else {
+        fail InjectorError { message: "source '$name': unknown type '$typ'" }
+    }
+
+    let url = codec.json_obj_get_str(sf, "url") ?? ""
+    let file = codec.json_obj_get_str(sf, "file") ?? ""
+    let proxy_url = codec.json_obj_get_str(sf, "proxy") ?? codec.json_obj_get_str(sf, "proxy_url") ?? ""
+    let refresh_secs = parse_duration_secs(codec.json_obj_get(sf, "refresh"), 3600u64)
+    let max_nodes = codec.json_obj_get_u64(sf, "max_nodes") ?? 0u64
+    let tag_prefix = codec.json_obj_get_str(sf, "tag_prefix") ?? name.clone()
+    let subnets_file = codec.json_obj_get_str(sf, "subnets_file") ?? ""
+    let exclude_transports = parse_str_array(codec.json_obj_get(sf, "exclude_transports"))
+
+    let checker_mode = CheckerMode.None
+    let checker_url = ""
+    let checker_auth = ""
+    let builtin_check = BuiltinCheckSpec.default()
+    let chk_val: Option<view codec.JsonVal> = match codec.json_obj_get(sf, "checker") {
+        .Some(v) => .Some(v),
+        .None => codec.json_obj_get(sf, "check"),
+    }
+    if chk_val is .Some(.Str(cs)) {
+        let l = netutil.ascii_lower(cs.trim())
+        if l == "builtin" || l == "xray" || l == "internal" {
+            checker_mode = CheckerMode.Builtin
+        }
+    } else if chk_val is .Some(.Obj(cf)) {
+        let ctype = netutil.ascii_lower(codec.json_obj_get_str(cf.view_of(), "type") ?? "")
+        if ctype == "builtin" || ctype == "xray" || ctype == "internal" {
+            checker_mode = CheckerMode.Builtin
+            let iv = parse_duration_secs(codec.json_obj_get(cf.view_of(), "interval"), 20u64)
+            let tmo_v: Option<view codec.JsonVal> = match codec.json_obj_get(cf.view_of(), "timeout") {
+                .Some(v) => .Some(v),
+                .None => codec.json_obj_get(cf.view_of(), "timeout_ms"),
+            }
+            let tmo = parse_duration_ms(tmo_v, 5_000u64)
+            let curl = codec.json_obj_get_str(cf.view_of(), "url") ?? "https://connectivitycheck.gstatic.com/generate_204"
+            let exp_u64 = codec.json_obj_get_u64(cf.view_of(), "expected_status") ?? 204u64
+            let conc = codec.json_obj_get_u64(cf.view_of(), "concurrency") ?? 12u64
+            let max_lat_v: Option<view codec.JsonVal> = match codec.json_obj_get(cf.view_of(), "max_latency") {
+                .Some(v) => .Some(v),
+                .None => codec.json_obj_get(cf.view_of(), "max_latency_ms"),
+            }
+            let max_lat = parse_duration_ms(max_lat_v, 0u64)
+            let sort_lat = parse_json_bool_opt(codec.json_obj_get(cf.view_of(), "sort_by_latency"), true)
+            let fo = parse_json_bool_opt(codec.json_obj_get(cf.view_of(), "fail_open"), true)
+            builtin_check = BuiltinCheckSpec {
+                interval_secs: if iv < 5u64 { 5u64 } else { iv },
+                timeout_ms: if tmo < 500u64 { 500u64 } else if tmo > 30_000u64 { 30_000u64 } else { tmo },
+                url: if curl.is_empty() { "https://connectivitycheck.gstatic.com/generate_204" } else { curl },
+                expected_status: if exp_u64 >= 100u64 && exp_u64 <= 599u64 { exp_u64.to_u16() } else { 204u16 },
+                concurrency: if conc == 0u64 { 1u64 } else if conc > 64u64 { 64u64 } else { conc },
+                max_latency_ms: max_lat,
+                sort_by_latency: sort_lat,
+                fail_open: fo,
+            }
+        } else {
+            checker_url = codec.json_obj_get_str(cf.view_of(), "url") ?? ""
+            checker_auth = codec.json_obj_get_str(cf.view_of(), "auth") ?? ""
+            if !checker_url.is_empty() {
+                checker_mode = CheckerMode.External
+            }
+        }
+    }
+
+    let allowed_subnets: Vec<netutil.Cidr> = if !subnets_file.is_empty() {
+        load_allowed_subnets(subnets_file)
+    } else {
+        []
+    }
+
+    let static_payload: Option<SourcePayload> = match kind {
+        .Raw => .Some(build_raw_payload(sf)),
+        .StaticUris => {
+            let uris = parse_str_array(codec.json_obj_get(sf, "uris"))
+            let joined = std.bytes.Bytes.with_capacity(512u64)
+            for u in uris {
+                joined.push_str(u)
+                joined.push_byte('\n')
+            }
+            let text = joined.to_str() catch { std.Malformed { .. } => "" }
+            let nodes = parse_uri_lines_to_nodes(
+                text,
+                tag_prefix,
+                exclude_transports.view_of(),
+                allowed_subnets.view_of(),
+                max_nodes,
+            )
+            .Some(nodes_to_payload(nodes.view_of()))
+        },
+        .UriFeed => {
+            if url.is_empty() && file.is_empty() {
+                fail InjectorError { message: "source '$name': uri_feed requires 'url' or 'file'" }
+            }
+            if url.is_empty() && !file.is_empty() {
+                let text = std.sys.Fs.read_text(file) catch {
+                    _ => fail InjectorError { message: "source '$name': cannot read file '$file'" }
+                }
+                let nodes = parse_uri_lines_to_nodes(
+                    text,
+                    tag_prefix,
+                    exclude_transports.view_of(),
+                    allowed_subnets.view_of(),
+                    max_nodes,
+                )
+                .Some(nodes_to_payload(nodes.view_of()))
+            } else {
+                .None
+            }
+        },
+        .SubUrl => {
+            if url.is_empty() {
+                fail InjectorError { message: "source '$name': sub_url requires 'url'" }
+            }
+            .None
+        },
+    }
+
+    let chk_tag = match checker_mode {
+        .None => "none",
+        .External => "ext:${checker_url}",
+        .Builtin => "builtin:${builtin_check.url}:${builtin_check.expected_status}:${builtin_check.max_latency_ms}:${builtin_check.sort_by_latency}",
+    }
+    let ckey = "${name}|${url}|${proxy_url}|${max_nodes}|${chk_tag}|${subnets_file}|${tag_prefix}"
+    SourceSpec {
+        name: name.clone(),
+        kind: kind,
+        cache_key: ckey,
+        url: url,
+        file: file,
+        proxy_url: proxy_url,
+        refresh_secs: refresh_secs,
+        max_nodes: max_nodes,
+        tag_prefix: tag_prefix,
+        subnets_file: subnets_file,
+        exclude_transports: exclude_transports,
+        checker_mode: checker_mode,
+        checker_url: checker_url,
+        checker_auth: checker_auth,
+        builtin_check: builtin_check,
+        allowed_subnets: allowed_subnets,
+        static_payload: static_payload,
+    }
+}
+
+priv fn validate_action_source(host_name: str, act: TrustAction, sources: [SourceSpec]) fails { InjectorError } {
+    if act is .UseSource(sname) {
+        let found = false
+        for s in sources {
+            if s.name == sname {
+                found = true
+                break
+            }
+        }
+        if !found {
+            fail InjectorError { message: "host '$host_name': references unknown source '$sname'" }
+        }
+    }
+}
+
+priv fn parse_host_entry(hf: [codec.JsonField], sources: [SourceSpec]) -> HostMountSpec fails { InjectorError } {
+    let name = (codec.json_obj_get_str(hf, "name") ?? "").trim()
+    if name.is_empty() {
+        fail InjectorError { message: "host entry is missing 'name'" }
+    }
+    let aliases = parse_str_array(codec.json_obj_get(hf, "aliases"))
+    let mode_s = netutil.ascii_lower(codec.json_obj_get_str(hf, "mode") ?? "replace_host")
+    let mode: MountMode = if mode_s == "replace_host" || mode_s == "replace" {
+        MountMode.ReplaceHost
+    } else if mode_s == "append" {
+        MountMode.Append
+    } else {
+        fail InjectorError { message: "host '$name': unknown mode '$mode_s'" }
+    }
+
+    let squad_uuid = codec.json_obj_get_str(hf, "squad_uuid") ?? codec.json_obj_get_str(hf, "squad") ?? ""
+    let min_trust_level = parse_json_i64_opt(codec.json_obj_get(hf, "min_trust_level"), 0i64)
+    let below_min_default: TrustAction = match mode {
+        .ReplaceHost => TrustAction.Drop,
+        .Append => TrustAction.Keep,
+    }
+    let below_min_action: TrustAction = match codec.json_obj_get(hf, "below_min") {
+        .Some(v) => parse_trust_action_val(v),
+        .None => below_min_default,
+    }
+
+    let default_action: TrustAction = match codec.json_obj_get(hf, "source") {
+        .Some(v) => parse_trust_action_val(v),
+        .None => match codec.json_obj_get(hf, "action") {
+            .Some(v2) => parse_trust_action_val(v2),
+            .None => TrustAction.Keep,
+        },
+    }
+
+    let by_trust: Vec<(str, TrustAction)> = []
+    if codec.json_obj_get(hf, "by_trust") is .Some(.Obj(btf)) {
+        for entry in btf {
+            let act = parse_trust_action_val(entry.value)
+            if netutil.ascii_eq_ignore_case(entry.key, "default") || entry.key == "*" {
+                default_action = act
+            } else {
+                by_trust.push((entry.key.clone(), act))
+            }
+        }
+    }
+
+    validate_action_source(name, default_action, sources)?
+    validate_action_source(name, below_min_action, sources)?
+    for pair in by_trust {
+        validate_action_source(name, pair.1, sources)?
+    }
+
+    let default_x_strat = match mode {
+        .ReplaceHost => XrayStrategy.PrependOutbounds,
+        .Append => XrayStrategy.AppendProfile,
+    }
+    let x_strat = default_x_strat
+    let x_tpl_host = ""
+    let x_remarks = name.clone()
+    if codec.json_obj_get(hf, "xray") is .Some(.Obj(xf)) {
+        let ss = netutil.ascii_lower(codec.json_obj_get_str(xf.view_of(), "strategy") ?? "")
+        if ss == "prepend_outbounds" || ss == "prepend" {
+            x_strat = XrayStrategy.PrependOutbounds
+        } else if ss == "replace_outbounds" || ss == "replace" {
+            x_strat = XrayStrategy.ReplaceOutbounds
+        } else if ss == "append_profile" || ss == "append" {
+            x_strat = XrayStrategy.AppendProfile
+        }
+        x_tpl_host = codec.json_obj_get_str(xf.view_of(), "template_host") ?? ""
+        if codec.json_obj_get_str(xf.view_of(), "remarks") is .Some(r) {
+            if !r.is_empty() { x_remarks = r }
+        }
+    }
+
+    let m_mode = MihomoGroupMode.UrlTest
+    let m_hidden = true
+    let m_hidden_set = false
+    let m_url = config.HEALTH_CHECK_URL
+    let m_interval: u64 = 300u64
+    let m_tolerance: u64 = 50u64
+    let m_layout = config.MihomoLayout { insertions: [], bridge: .None }
+    if codec.json_obj_get(hf, "mihomo") is .Some(.Obj(mf)) {
+        let as_s = netutil.ascii_lower(codec.json_obj_get_str(mf.view_of(), "as") ?? codec.json_obj_get_str(mf.view_of(), "type") ?? "")
+        if as_s == "url-test" || as_s == "urltest" {
+            m_mode = MihomoGroupMode.UrlTest
+        } else if as_s == "fallback" {
+            m_mode = MihomoGroupMode.Fallback
+        } else if as_s == "select" {
+            m_mode = MihomoGroupMode.Select
+            if !m_hidden_set { m_hidden = false }
+        } else if as_s == "inline" {
+            m_mode = MihomoGroupMode.Inline
+        }
+        if codec.json_obj_get(mf.view_of(), "hidden") is .Some(hv) {
+            m_hidden = parse_json_bool_opt(.Some(hv), m_hidden)
+            m_hidden_set = true
+        }
+        if codec.json_obj_get_str(mf.view_of(), "url") is .Some(u) {
+            if !u.is_empty() { m_url = u }
+        }
+        m_interval = codec.json_obj_get_u64(mf.view_of(), "interval") ?? 300u64
+        m_tolerance = codec.json_obj_get_u64(mf.view_of(), "tolerance") ?? 50u64
+        m_layout = parse_mihomo_layout_val(codec.json_obj_get(mf.view_of(), "layout"))
+        if m_layout.insertions.len() == 0u64 {
+            if codec.json_obj_get(mf.view_of(), "insert_into") is .Some(.Arr(arr)) {
+                for item in arr {
+                    if item is .Obj(ifields) {
+                        let g = codec.json_obj_get_str(ifields.view_of(), "group") ?? ""
+                        let a = codec.json_obj_get_str(ifields.view_of(), "after") ?? ""
+                        if !g.is_empty() {
+                            m_layout.insertions.push(config.MihomoInsertion { group: g, after: a })
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let sb_mode = SingBoxGroupMode.UrlTest
+    let sb_url = config.HEALTH_CHECK_URL
+    let sb_interval = "5m"
+    if codec.json_obj_get(hf, "singbox") is .Some(.Obj(sbf)) {
+        let as_s = netutil.ascii_lower(codec.json_obj_get_str(sbf.view_of(), "as") ?? codec.json_obj_get_str(sbf.view_of(), "type") ?? "")
+        if as_s == "urltest" || as_s == "url-test" {
+            sb_mode = SingBoxGroupMode.UrlTest
+        } else if as_s == "selector" || as_s == "select" {
+            sb_mode = SingBoxGroupMode.Selector
+        } else if as_s == "inline" {
+            sb_mode = SingBoxGroupMode.Inline
+        }
+        if codec.json_obj_get_str(sbf.view_of(), "url") is .Some(u) {
+            if !u.is_empty() { sb_url = u }
+        }
+        if codec.json_obj_get_str(sbf.view_of(), "interval") is .Some(iv) {
+            if !iv.is_empty() { sb_interval = iv }
+        }
+    }
+
+    let uri_enabled = match mode {
+        .ReplaceHost => true,
+        .Append => false,
+    }
+    let uri_prefix = ""
+    if codec.json_obj_get(hf, "uri") is .Some(.Obj(uf)) {
+        uri_enabled = parse_json_bool_opt(codec.json_obj_get(uf.view_of(), "enabled"), uri_enabled)
+        uri_prefix = codec.json_obj_get_str(uf.view_of(), "tag_prefix") ?? ""
+    }
+
+    HostMountSpec {
+        name: name,
+        aliases: aliases,
+        mode: mode,
+        squad_uuid: squad_uuid,
+        min_trust_level: min_trust_level,
+        below_min_action: below_min_action,
+        by_trust: by_trust,
+        default_action: default_action,
+        xray: XrayTargetSpec {
+            strategy: x_strat,
+            template_host: x_tpl_host,
+            remarks: x_remarks,
+        },
+        mihomo: MihomoTargetSpec {
+            group_mode: m_mode,
+            hidden: m_hidden,
+            url: m_url,
+            interval: m_interval,
+            tolerance: m_tolerance,
+            layout: m_layout,
+        },
+        singbox: SingBoxTargetSpec {
+            group_mode: sb_mode,
+            url: sb_url,
+            interval: sb_interval,
+        },
+        uri: UriTargetSpec {
+            enabled: uri_enabled,
+            tag_prefix: uri_prefix,
+        },
+    }
+}
+
+priv fn finalize_spec(move sources: Vec<SourceSpec>, move hosts: Vec<HostMountSpec>) -> InjectorSpec {
+    let needed_squads: Vec<str> = []
+    let needs_trust = false
+    let has_append = false
+    let has_uri = false
+
+    for h in hosts {
+        if !h.squad_uuid.is_empty() {
+            let exists = false
+            for s in needed_squads {
+                if s == h.squad_uuid { exists = true; break }
+            }
+            if !exists {
+                needed_squads.push(h.squad_uuid.clone())
+            }
+        }
+        if h.by_trust.len() > 0u64 || h.min_trust_level > 0i64 {
+            needs_trust = true
+        }
+        if (h.mode is .Append) || h.mihomo.layout.insertions.len() > 0u64 || h.mihomo.layout.bridge.is_some() {
+            has_append = true
+        }
+        if h.uri.enabled {
+            has_uri = true
+        }
+    }
+
+    let has_builtin = false
+    for s in sources {
+        if s.checker_mode is .Builtin {
+            has_builtin = true
+            break
+        }
+    }
+
+    InjectorSpec {
+        sources: sources,
+        hosts: hosts,
+        needed_squads: needed_squads,
+        needs_trust: needs_trust,
+        has_append_mounts: has_append,
+        has_uri_mounts: has_uri,
+        has_builtin_checker: has_builtin,
+    }
+}
+
+pub fn parse_injector_spec_bytes(raw: [u8]) -> InjectorSpec needs { std.sys.Fs } fails { InjectorError } {
+    if raw.len == 0u64 {
+        return InjectorSpec.empty()
+    }
+    let ydoc = yaml.parse_bytes(raw) catch {
+        e => fail InjectorError { message: "failed to parse injectors YAML/JSON: $e" }
+    }
+    let .Some(root) = codec.yaml_to_jsonval(ydoc) else {
+        fail InjectorError { message: "injectors config exceeded YAML limits" }
+    }
+    let .Obj(top) = root else {
+        fail InjectorError { message: "injectors config root must be a YAML/JSON object" }
+    }
+
+    let sources: Vec<SourceSpec> = []
+    if codec.json_obj_get(top.view_of(), "sources") is .Some(.Obj(smap)) {
+        for entry in smap {
+            if entry.value is .Obj(sf) {
+                sources.push(parse_source_entry(entry.key, sf.view_of())?)
+            } else {
+                fail InjectorError { message: "source '${entry.key}' must be an object" }
+            }
+        }
+    }
+
+    let hosts: Vec<HostMountSpec> = []
+    if codec.json_obj_get(top.view_of(), "hosts") is .Some(.Arr(harr)) {
+        for item in harr {
+            if item is .Obj(hf) {
+                hosts.push(parse_host_entry(hf.view_of(), sources.view_of())?)
+            } else {
+                fail InjectorError { message: "each entry in 'hosts' must be an object" }
+            }
+        }
+    }
+
+    finalize_spec(move sources, move hosts)
+}
+
+pub fn load_spec_from_config(cfg: config.Config) -> InjectorSpec needs { std.sys.Fs } fails { InjectorError } {
+    if cfg.injectors_file.is_empty() {
+        return InjectorSpec.empty()
+    }
+    let text = std.sys.Fs.read_text(cfg.injectors_file) catch {
+        _ => fail InjectorError { message: "failed to read INJECTORS_FILE: ${cfg.injectors_file}" }
+    }
+    parse_injector_spec_bytes(std.bytes.of_str(text).view_of())?
+}

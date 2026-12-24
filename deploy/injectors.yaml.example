@@ -1,0 +1,136 @@
+# pulse Host-Anchored Injectors configuration (hot-reloaded every 5s)
+# Point INJECTORS_FILE=./deploy/injectors.yaml in pulse environment.
+#
+# How it works:
+#   1. Define reusable `sources` (uri_feed, static_uris, raw JSON/YAML, sub_url).
+#   2. Bind them to host names in `hosts`:
+#      - mode: replace_host (recommended) — create a placeholder host in Remnawave Panel
+#        (e.g. 0.0.0.0:1 with remark "🇯🇵 Белый универсал") and place it wherever you want
+#        in Panel squads & templates. pulse swaps that anchor host in-place for Xray,
+#        Mihomo, sing-box and Base64 URI clients.
+#      - mode: append — legacy behavior: appends a group/profile even without an anchor host
+#        (optionally gated by `squad_uuid`, `by_trust`, `min_trust_level`).
+#   3. Optional `rwp-shop` Trust Levels integration (read-only from Remnawave user metadata
+#      `rwp_trust` & `rwp_trust_level`): route the same host name to different sources or
+#      `drop` (hide) it for untrusted / newbie users.
+
+sources:
+  # External URI feed (vless://, trojan://, ss://, hysteria2://; plain or Base64)
+  wl_public:
+    type: uri_feed
+    url: https://example.com/whitelist.txt
+    # proxy: socks5h://127.0.0.1:1080
+    refresh: 1h
+    max_nodes: 100
+    tag_prefix: wl
+    subnets_file: ./templates/allowed_subnets.txt
+    exclude_transports: [xhttp, ws]
+    # Built-in Xray prober (probes every node through a single managed `xray run -c stdin:`,
+    # filters dead/slow nodes, sorts fastest-first across Xray/Mihomo/sing-box/URI):
+    checker:
+      type: builtin
+      interval: 20s
+      timeout: 5s
+      url: https://connectivitycheck.gstatic.com/generate_204
+      expected_status: 204
+      concurrency: 12
+      max_latency_ms: 0        # 0 = no latency cap; e.g. 1500 drops nodes > 1500ms
+      sort_by_latency: true
+      fail_open: true          # serve unfiltered nodes before first probe round finishes
+    # Or shorthand: `checker: builtin` (uses defaults above)
+    # Or legacy external xray-checker sidecar:
+    # checker:
+    #   url: http://127.0.0.1:2112
+    #   auth: "user:pass"
+
+  # Static list of URIs inline in config
+  wl_private:
+    type: static_uris
+    tag_prefix: priv
+    uris:
+      - "vless://11111111-2222-3333-4444-555555555555@198.51.100.10:443?type=tcp&security=reality&pbk=KEY&fp=chrome&sni=www.apple.com&sid=abcd&flow=xtls-rprx-vision#Priv-1"
+      - "trojan://secretpass@198.51.100.11:443?sni=example.com&fp=chrome#Priv-2"
+
+  # Raw core-specific payloads (WireGuard, custom chains, dialer-proxy, anything)
+  warp_raw:
+    type: raw
+    xray:
+      - tag: warp-out
+        protocol: wireguard
+        settings:
+          secretKey: "REPLACE_WITH_WG_PRIVATE_KEY"
+          address: ["172.16.0.2/32"]
+          peers:
+            - publicKey: "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="
+              endpoint: "162.159.192.1:2408"
+    mihomo:
+      - name: warp-out
+        type: wireguard
+        server: 162.159.192.1
+        port: 2408
+        ip: 172.16.0.2
+        private-key: "REPLACE_WITH_WG_PRIVATE_KEY"
+        public-key: "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="
+        udp: true
+    singbox:
+      - type: wireguard
+        tag: warp-out
+        server: 162.159.192.1
+        server_port: 2408
+        local_address: ["172.16.0.2/32"]
+        private_key: "REPLACE_WITH_WG_PRIVATE_KEY"
+        peer_public_key: "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="
+
+  # External subscription URL (auto-detects Xray JSON, Mihomo YAML, sing-box JSON, or Base64 URIs)
+  partner_sub:
+    type: sub_url
+    url: https://partner.example.com/sub/token
+    refresh: 30m
+    max_nodes: 20
+    tag_prefix: partner
+
+hosts:
+  # Host-anchored injection with per-trust routing (`rwp_trust` from rwp-shop metadata)
+  - name: "🇯🇵 Белый универсал"
+    aliases: ["🇷🇺 WHITELIST", "WHITELIST"]
+    mode: replace_host
+    by_trust:
+      trusted: wl_private     # trusted clients get private low-load pool
+      user: wl_public         # regular paid users get standard WL feed
+      default: drop           # newbie / unknown trust -> hide this host completely
+    xray:
+      strategy: prepend_outbounds   # prepend_outbounds | replace_outbounds | append_profile
+    mihomo:
+      as: url-test                  # url-test | fallback | select | inline
+      hidden: true
+      interval: 300
+      tolerance: 50
+    singbox:
+      as: urltest                   # urltest | selector | inline
+      interval: "5m"
+    uri:
+      enabled: true
+      tag_prefix: "🇯🇵 WL #"
+
+  # Raw WireGuard injected inline wherever "☁️ WARP" appears, only for trust_level >= 2
+  - name: "☁️ WARP"
+    mode: replace_host
+    min_trust_level: 2
+    below_min: drop
+    source: warp_raw
+    mihomo:
+      as: inline
+    singbox:
+      as: inline
+    uri:
+      enabled: false
+
+  # Partner reserve pool — controlled purely via Panel squads (no trust gate needed)
+  - name: "🛡 Резерв"
+    mode: replace_host
+    source: partner_sub
+    mihomo:
+      as: fallback
+      hidden: false
+    singbox:
+      as: selector

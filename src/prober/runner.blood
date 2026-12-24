@@ -1,0 +1,436 @@
+namespace prober;
+
+priv struct SingleProbeOut {
+    pub node_idx: u64,
+    pub tag: str,
+    pub address: str,
+    pub up: bool,
+    pub latency_ms: u64,
+}
+
+priv struct SourceSchedule {
+    pub name: str,
+    pub last_probe_ns: u64,
+}
+
+priv fn log_prober_info(event: str, detail: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("{\"level\":\"info\",\"event\":${std.json.encode(event)},\"detail\":${std.json.encode(detail)}}")
+}
+
+priv fn log_prober_err(event: str, detail: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("{\"level\":\"error\",\"event\":${std.json.encode(event)},\"detail\":${std.json.encode(detail)}}")
+}
+
+priv fn sort_probe_winners(mut items: Vec<(u64, u64)>) {
+    let n = items.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key = items[i]
+        let j = i
+        while j > 0u64 && items[j - 1u64].1 > key.1 {
+            items[j] = items[j - 1u64]
+            j -= 1u64
+        }
+        items[j] = key
+        i += 1u64
+    }
+}
+
+priv fn sort_u64_asc(mut vals: Vec<u64>) {
+    let n = vals.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key = vals[i]
+        let j = i
+        while j > 0u64 && vals[j - 1u64] > key {
+            vals[j] = vals[j - 1u64]
+            j -= 1u64
+        }
+        vals[j] = key
+        i += 1u64
+    }
+}
+
+priv fn run_probe_worker(
+    move t_sh: std.sync.Shared<Vec<ProbeTarget>>,
+    move idx_sh: std.sync.Shared<std.sync.Mutex<u64>>,
+    move o_sh: std.sync.Shared<std.sync.Mutex<Vec<SingleProbeOut>>>,
+    move s_sh: std.sync.Shared<std.sync.WaitFlag>,
+    url_c: str,
+    sec_c: str,
+    socks_port: u16,
+    timeout_ms: u64,
+    expected_status: u16,
+    max_lat: u64,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    loop {
+        let stopped = std.sync.Shared.with(s_sh) { sf => sf.is_set() }
+        if stopped {
+            break
+        }
+        let my_idx: u64 = std.sync.Shared.with_mutex(idx_sh) { mut cur =>
+            let v = cur
+            cur = cur + 1u64
+            v
+        }
+        let tgt_opt: Option<ProbeTarget> = std.sync.Shared.with(t_sh) { ts =>
+            if my_idx < ts.len() { .Some(ts[my_idx].clone()) } else { .None }
+        }
+        let .Some(tgt) = tgt_opt else {
+            break
+        }
+        let proxy_url = "socks5://${tgt.probe_user}:${sec_c}@127.0.0.1:${socks_port}"
+        let probe_res: Result<(u16, u64), netutil.ProxyFetchError> = try {
+            std.Result.Ok(netutil.proxy_http_probe(proxy_url, url_c, timeout_ms)?)
+        } catch {
+            e => std.Result.Err(e)
+        }
+        let out_item = match probe_res {
+            std.Result.Ok((st, rtt)) => {
+                let ok = st == expected_status && (max_lat == 0u64 || rtt <= max_lat)
+                SingleProbeOut {
+                    node_idx: tgt.node_idx,
+                    tag: tgt.orig_tag,
+                    address: tgt.address,
+                    up: ok,
+                    latency_ms: if ok { rtt } else { 0u64 },
+                }
+            },
+            std.Result.Err(_) => SingleProbeOut {
+                node_idx: tgt.node_idx,
+                tag: tgt.orig_tag,
+                address: tgt.address,
+                up: false,
+                latency_ms: 0u64,
+            },
+        }
+        std.sync.Shared.with_mutex(o_sh) { mut list =>
+            list.push(move out_item)
+        }
+    }
+    std.sync.Shared.release(move t_sh)
+    std.sync.Shared.release_mutex(move idx_sh)
+    std.sync.Shared.release_mutex(move o_sh)
+    std.sync.Shared.release(move s_sh)
+}
+
+priv fn probe_source_targets(
+    move targets: Vec<ProbeTarget>,
+    check: injector.BuiltinCheckSpec,
+    socks_port: u16,
+    socks_secret: str,
+    stop_sh: std.sync.Shared<std.sync.WaitFlag>,
+) -> Vec<SingleProbeOut> needs { std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let total = targets.len()
+    if total == 0u64 {
+        return []
+    }
+
+    let workers = check.concurrency
+    if workers == 0u64 { workers = 1u64 }
+    if workers > total { workers = total }
+
+    let targets_sh = std.sync.Shared.new(move targets)
+    let next_idx_sh = std.sync.Shared.new_mutex(0u64)
+    let empty_outs: Vec<SingleProbeOut> = []
+    let outs_sh = std.sync.Shared.new_mutex(move empty_outs)
+
+    let target_url = check.url.clone()
+    let timeout_ms = check.timeout_ms
+    let expected_status = check.expected_status
+    let max_lat = check.max_latency_ms
+
+    scope {
+        let handles: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _w in 0u64..workers {
+            let h: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let t_sh = targets_sh.share()
+                let idx_sh = next_idx_sh.share()
+                let o_sh = outs_sh.share()
+                let s_sh = stop_sh.share()
+                run_probe_worker(
+                    move t_sh,
+                    move idx_sh,
+                    move o_sh,
+                    move s_sh,
+                    target_url.clone(),
+                    socks_secret.clone(),
+                    socks_port,
+                    timeout_ms,
+                    expected_status,
+                    max_lat,
+                )
+            }
+            handles.push(move h)
+        }
+        for h in move handles {
+            std.tasks.Task.join_ok<()>(move h)
+        }
+    }
+
+    let final_outs = std.sync.Shared.with_mutex(outs_sh) { mut list => list.clone() }
+    std.sync.Shared.release(move targets_sh)
+    std.sync.Shared.release_mutex(move next_idx_sh)
+    std.sync.Shared.release_mutex(move outs_sh)
+    final_outs
+}
+
+priv fn get_last_probe_ns(scheds: [SourceSchedule], name: str) -> u64 {
+    for sc in scheds {
+        if sc.name == name {
+            return sc.last_probe_ns
+        }
+    }
+    0u64
+}
+
+priv fn set_last_probe_ns(mut scheds: Vec<SourceSchedule>, name: str, now_ns: u64) {
+    for i in 0u64..scheds.len() {
+        if scheds[i].name == name {
+            scheds[i].last_probe_ns = now_ns
+            return
+        }
+    }
+    scheds.push(SourceSchedule { name: name.clone(), last_probe_ns: now_ns })
+}
+
+/// Background built-in Xray prober loop.
+/// When no source uses `checker: builtin`, Xray is never spawned and the loop idles cheaply.
+/// Hot-reloads topology automatically when `injectors.yaml` or upstream feeds change.
+pub fn run_prober_loop(
+    xray_bin: str,
+    move istore: injector.InjectorStore,
+    move stop_sh: std.sync.Shared<std.sync.WaitFlag>,
+) needs { std.tasks.Tasks, http.Client, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Stdio } {
+    let proc = XrayProc.empty()
+    let scheds: Vec<SourceSchedule> = []
+    let fail_backoff_until_ns: u64 = 0u64
+    let last_failed_topo_hash: u64 = 0u64
+    let xray_major_detected: u64 = 0u64
+
+    loop {
+        let stopped = std.sync.Shared.with(stop_sh) { sf => sf.is_set() }
+        if stopped {
+            break
+        }
+
+        let now_ns = std.sys.Clock.now()
+        let sp_sh = istore.get_spec_shared(now_ns)
+        let has_builtin = std.sync.Shared.with(sp_sh) { s => s.has_builtin_checker }
+        let sources = std.sync.Shared.with(sp_sh) { s => s.sources.clone() }
+        std.sync.Shared.release(move sp_sh)
+
+        if !has_builtin {
+            if proc.port > 0u16 {
+                proc.stop()
+                log_prober_info("prober_xray_stop", "no builtin checker sources active")
+            }
+            let empty_names: Vec<str> = []
+            istore.prune_probe_results(empty_names.view_of())
+            let _ = std.sync.Shared.with(stop_sh) { sf =>
+                std.sync.WaitFlag.wait_timeout(sf, 5_000_000_000u64)
+            }
+            continue
+        }
+
+        let active_names: Vec<str> = []
+        let raw_payloads: Vec<Option<injector.SourcePayload>> = []
+        for src in sources {
+            if src.checker_mode is injector.CheckerMode.Builtin {
+                active_names.push(src.name.clone())
+                let raw_opt = istore.get_raw_source(src, now_ns)
+                match raw_opt {
+                    .Some(cs) => raw_payloads.push(.Some(cs.payload)),
+                    .None => raw_payloads.push(.None),
+                }
+            } else {
+                raw_payloads.push(.None)
+            }
+        }
+        istore.prune_probe_results(active_names.view_of())
+
+        if xray_major_detected == 0u64 {
+            xray_major_detected = detect_xray_major_version(xray_bin)
+        }
+        let flatten_v26 = xray_major_detected >= 26u64
+        let all_targets = build_probe_targets(sources.view_of(), raw_payloads.view_of(), flatten_v26)
+        let topo_hash = compute_topology_hash(all_targets.view_of())
+
+        if topo_hash == 0u64 {
+            if proc.port > 0u16 {
+                proc.stop()
+            }
+            let _ = std.sync.Shared.with(stop_sh) { sf =>
+                std.sync.WaitFlag.wait_timeout(sf, 2_000_000_000u64)
+            }
+            continue
+        }
+
+        let topo_changed = topo_hash != proc.topology_hash
+        let need_start = topo_changed || !proc.is_alive()
+
+        if need_start {
+            if now_ns < fail_backoff_until_ns && topo_hash == last_failed_topo_hash {
+                let _ = std.sync.Shared.with(stop_sh) { sf =>
+                    std.sync.WaitFlag.wait_timeout(sf, 1_000_000_000u64)
+                }
+                continue
+            }
+            let start_res: Result<u16, ProberError> = std.sync.Shared.with(stop_sh) { sf =>
+                try {
+                    std.Result.Ok(proc.start(xray_bin, all_targets.view_of(), topo_hash, sf)?)
+                } catch {
+                    e => std.Result.Err(e)
+                }
+            }
+            match start_res {
+                std.Result.Ok(port) => {
+                    fail_backoff_until_ns = 0u64
+                    last_failed_topo_hash = 0u64
+                    log_prober_info(
+                        "prober_xray_start",
+                        "port=${port} targets=${all_targets.len()} bin=${xray_bin}",
+                    )
+                    scheds = []
+                },
+                std.Result.Err(e) => {
+                    log_prober_err("prober_xray_error", e.message)
+                    last_failed_topo_hash = topo_hash
+                    fail_backoff_until_ns = std.sys.Clock.now() + 10_000_000_000u64
+                    let _ = std.sync.Shared.with(stop_sh) { sf =>
+                        std.sync.WaitFlag.wait_timeout(sf, 2_000_000_000u64)
+                    }
+                    continue
+                },
+            }
+        }
+
+        let min_wait_ns: u64 = 5_000_000_000u64
+        for si in 0u64..sources.len() {
+            let stopped_mid = std.sync.Shared.with(stop_sh) { sf => sf.is_set() }
+            if stopped_mid {
+                break
+            }
+            let src = sources[si]
+            if !(src.checker_mode is injector.CheckerMode.Builtin) {
+                continue
+            }
+            let .Some(raw_payload) = raw_payloads[si] else {
+                continue
+            }
+            let iv_ns = src.builtin_check.interval_secs * 1_000_000_000u64
+            let last_ns = get_last_probe_ns(scheds.view_of(), src.name)
+            let cur_ns = std.sys.Clock.now()
+            if last_ns > 0u64 && cur_ns < last_ns + iv_ns {
+                let rem = (last_ns + iv_ns) - cur_ns
+                if rem < min_wait_ns {
+                    min_wait_ns = rem
+                }
+                continue
+            }
+
+            let src_targets: Vec<ProbeTarget> = []
+            for t in all_targets {
+                if t.source_name == src.name {
+                    src_targets.push(t.clone())
+                }
+            }
+            if src_targets.len() == 0u64 {
+                set_last_probe_ns(mut scheds, src.name, cur_ns)
+                continue
+            }
+
+            let round_t0 = std.sys.Clock.now()
+            let outs = probe_source_targets(
+                move src_targets,
+                src.builtin_check,
+                proc.port,
+                proc.secret,
+                stop_sh,
+            )
+
+            let stopped_after = std.sync.Shared.with(stop_sh) { sf => sf.is_set() }
+            if stopped_after {
+                break
+            }
+
+            let winners: Vec<(u64, u64)> = []
+            let up_lats: Vec<u64> = []
+            let stats: Vec<injector.ProbeNodeStat> = []
+            for o in move outs {
+                if o.up {
+                    winners.push((o.node_idx, o.latency_ms))
+                    up_lats.push(o.latency_ms)
+                }
+                stats.push(injector.ProbeNodeStat {
+                    tag: o.tag,
+                    address: o.address,
+                    up: o.up,
+                    latency_ms: o.latency_ms,
+                })
+            }
+
+            if src.builtin_check.sort_by_latency {
+                sort_probe_winners(mut winners)
+            } else {
+                let by_idx: Vec<(u64, u64)> = []
+                for w in winners {
+                    by_idx.push((w.0, w.0))
+                }
+                sort_probe_winners(mut by_idx)
+                winners = by_idx
+            }
+
+            let keep_indices: Vec<u64> = []
+            for w in winners {
+                keep_indices.push(w.0)
+            }
+            let filtered_payload = injector.filter_reorder_payload(raw_payload, keep_indices.view_of())
+
+            let min_ms: u64 = 0u64
+            let p50_ms: u64 = 0u64
+            if up_lats.len() > 0u64 {
+                sort_u64_asc(mut up_lats)
+                min_ms = up_lats[0u64]
+                p50_ms = up_lats[up_lats.len() / 2u64]
+            }
+
+            let nodes_total = raw_payload.xray_outbounds.len()
+            let nodes_up = keep_indices.len()
+            let round_done_ns = std.sys.Clock.now()
+            let dur_ms = if round_done_ns > round_t0 { (round_done_ns - round_t0) / 1_000_000u64 } else { 0u64 }
+
+            let result = injector.ProbeSourceResult {
+                source_name: src.name.clone(),
+                cache_key: src.cache_key.clone(),
+                payload: filtered_payload,
+                nodes_total: nodes_total,
+                nodes_up: nodes_up,
+                min_ms: min_ms,
+                p50_ms: p50_ms,
+                stats: stats,
+                updated_ns: round_done_ns,
+            }
+            istore.set_probe_result(move result)
+            set_last_probe_ns(mut scheds, src.name, round_done_ns)
+
+            log_prober_info(
+                "prober_round",
+                "source=${src.name} total=${nodes_total} up=${nodes_up} min_ms=${min_ms} p50_ms=${p50_ms} dur_ms=${dur_ms}",
+            )
+
+            if iv_ns < min_wait_ns {
+                min_wait_ns = iv_ns
+            }
+        }
+
+        let wait_ns = if min_wait_ns > 2_000_000_000u64 { 2_000_000_000u64 } else if min_wait_ns < 200_000_000u64 { 200_000_000u64 } else { min_wait_ns }
+        let _ = std.sync.Shared.with(stop_sh) { sf =>
+            std.sync.WaitFlag.wait_timeout(sf, wait_ns)
+        }
+    }
+
+    proc.close()
+    injector.InjectorStore.release(move istore)
+    std.sync.Shared.release(move stop_sh)
+}

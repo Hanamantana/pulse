@@ -1,0 +1,205 @@
+namespace codec;
+
+pub const JSON_MAX_DEPTH: u64 = 64u64
+pub const JSON_MAX_NODES: u64 = 300_000u64
+
+@derive(std.Eq)
+pub struct JsonField {
+    pub key: str,
+    pub value: JsonVal,
+}
+
+@derive(std.Eq)
+pub enum JsonVal {
+    Null,
+    Bool(bool),
+    Num(str),
+    Str(str),
+    Raw(str),
+    Arr(Vec<JsonVal>),
+    Obj(Vec<JsonField>),
+}
+
+@derive(std.Eq, std.Show)
+pub struct JsonParseError {
+    pub message: str,
+}
+
+pub fn json_parse(bytes: [u8]) -> JsonVal fails { JsonParseError } {
+    let c = std.json.Cursor.new(bytes)
+    let nodes: u64 = 0u64
+    let v = parse_cursor(c, 0u64, mut nodes)?
+    v
+}
+
+priv fn parse_cursor(c: std.json.Cursor, depth: u64, mut nodes: u64) -> JsonVal fails { JsonParseError } {
+    if depth > JSON_MAX_DEPTH {
+        fail JsonParseError { message: "json max depth exceeded" }
+    }
+    nodes += 1u64
+    if nodes > JSON_MAX_NODES {
+        fail JsonParseError { message: "json max nodes exceeded" }
+    }
+    let kind = c.kind() catch { std.json.Bad { .. } => fail JsonParseError { message: "invalid json token" } }
+    match kind {
+        std.json.Kind.Null => {
+            c.as_null() catch { std.json.Bad { .. } => fail JsonParseError { message: "invalid null" } }
+            JsonVal.Null
+        },
+        std.json.Kind.Bool => {
+            let b = c.as_bool() catch { std.json.Bad { .. } => fail JsonParseError { message: "invalid bool" } }
+            JsonVal.Bool(b)
+        },
+        std.json.Kind.Number => {
+            let raw = c.raw() catch { std.json.Bad { .. } => fail JsonParseError { message: "invalid number" } }
+            let s = std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => fail JsonParseError { message: "invalid utf8 number" } }
+            JsonVal.Num(s)
+        },
+        std.json.Kind.Str => {
+            let s = c.as_str() catch { std.json.Bad { .. } => fail JsonParseError { message: "invalid string" } }
+            JsonVal.Str(s)
+        },
+        std.json.Kind.Array => {
+            let items: Vec<JsonVal> = []
+            let cur = c
+            loop {
+                let next = cur.next_elem() catch { std.json.Bad { .. } => fail JsonParseError { message: "invalid array elem" } }
+                let .Some(elem_cur) = next else { break }
+                let item = parse_cursor(elem_cur, depth + 1u64, mut nodes)?
+                items.push(move item)
+            }
+            JsonVal.Arr(items)
+        },
+        std.json.Kind.Object => {
+            let fields: Vec<JsonField> = []
+            let cur = c
+            loop {
+                let next = cur.next_field() catch { std.json.Bad { .. } => fail JsonParseError { message: "invalid object field" } }
+                let .Some(f) = next else { break }
+                let k = f.key_str() catch { std.json.Bad { .. } => fail JsonParseError { message: "invalid object key" } }
+                let val = parse_cursor(f.value, depth + 1u64, mut nodes)?
+                fields.push(JsonField { key: k, value: val })
+            }
+            JsonVal.Obj(fields)
+        },
+    }
+}
+
+pub fn json_write(v: JsonVal, mut out: std.bytes.Bytes) {
+    match v {
+        .Null => out.push_str("null"),
+        .Bool(b) => {
+            if b {
+                out.push_str("true")
+            } else {
+                out.push_str("false")
+            }
+        },
+        .Num(n) => out.push_str(n),
+        .Str(s) => std.json.push_str_with(mut out, s, std.json.PutStrOptions {}),
+        .Raw(raw) => out.push_str(raw),
+        .Arr(items) => {
+            out.push_byte('[')
+            for i in 0u64..items.len() {
+                if i > 0u64 {
+                    out.push_byte(',')
+                }
+                json_write(items[i], mut out)
+            }
+            out.push_byte(']')
+        },
+        .Obj(fields) => {
+            out.push_byte('{')
+            for i in 0u64..fields.len() {
+                if i > 0u64 {
+                    out.push_byte(',')
+                }
+                std.json.push_str_with(mut out, fields[i].key, std.json.PutStrOptions {})
+                out.push_byte(':')
+                json_write(fields[i].value, mut out)
+            }
+            out.push_byte('}')
+        },
+    }
+}
+
+pub fn json_stringify_cap(v: JsonVal, cap: u64) -> Vec<u8> {
+    let c = if cap < 256u64 { 256u64 } else { cap }
+    let b = std.bytes.Bytes.with_capacity(c)
+    json_write(v, mut b)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn json_stringify(v: JsonVal) -> Vec<u8> {
+    json_stringify_cap(v, 256u64)
+}
+
+pub fn json_stringify_str(v: JsonVal) -> str {
+    let b = std.bytes.Bytes.with_capacity(256u64)
+    json_write(v, mut b)
+    b.to_str() catch { std.Malformed { .. } => "null" }
+}
+
+pub fn json_obj_get(fields: [JsonField], key: str) -> Option<view JsonVal> from { fields } {
+    for i in 0u64..fields.len {
+        if fields[i].key == key {
+            return .Some(fields[i].value)
+        }
+    }
+    .None
+}
+
+pub fn json_obj_get_str(fields: [JsonField], key: str) -> Option<str> {
+    if json_obj_get(fields, key) is .Some(v) {
+        if v is .Str(s) {
+            return .Some(s.clone())
+        }
+    }
+    .None
+}
+
+pub fn json_obj_get_u64(fields: [JsonField], key: str) -> Option<u64> {
+    if json_obj_get(fields, key) is .Some(v) {
+        if v is .Num(n) {
+            let parsed = std.num.parse_u64(n) catch {
+                std.Malformed { .. } => return .None,
+                std.Overflow { .. } => return .None,
+            }
+            return .Some(parsed)
+        }
+    }
+    .None
+}
+
+pub fn json_obj_set(mut fields: Vec<JsonField>, key: str, move val: JsonVal) {
+    for i in 0u64..fields.len() {
+        if fields[i].key == key {
+            fields[i].value = val
+            return
+        }
+    }
+    fields.push(JsonField { key: key.clone(), value: val })
+}
+
+pub fn json_obj_take(mut fields: Vec<JsonField>, key: str) -> Option<JsonVal> {
+    for i in 0u64..fields.len() {
+        if fields[i].key == key {
+            return .Some(std.mem.replace(mut fields[i].value, JsonVal.Null))
+        }
+    }
+    .None
+}
+
+pub fn json_int(n: u64) -> JsonVal {
+    let b = std.bytes.Bytes.with_capacity(24u64)
+    b.push_u64(n)
+    let s = b.to_str() catch { std.Malformed { .. } => "0" }
+    JsonVal.Num(s)
+}
+
+pub fn json_i64(n: i64) -> JsonVal {
+    let b = std.bytes.Bytes.with_capacity(24u64)
+    b.push_i64(n)
+    let s = b.to_str() catch { std.Malformed { .. } => "0" }
+    JsonVal.Num(s)
+}

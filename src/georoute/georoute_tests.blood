@@ -1,0 +1,15 @@
+namespace georoute;
+
+test "routing_header_parse_both_happ_and_incy" {
+    let payload = "{\"Geositeurl\":\"https://example.com/geosite.dat\",\"Geoipurl\":\"https://example.com/geoip.dat\"}"
+    let b64 = std.enc.base64_str(std.bytes.of_str(payload).view_of(), std.enc.Base64.UrlNoPad)
+    let g1 = parse_routing_urls("incy://routing/$b64")
+    assert g1.geosite_url == "https://example.com/geosite.dat"
+    assert g1.geoip_url == "https://example.com/geoip.dat"
+    let g2 = parse_routing_urls("happ://routing/onadd/$b64")
+    assert g2.geosite_url == "https://example.com/geosite.dat"
+    assert g2.geoip_url == "https://example.com/geoip.dat"
+    assert !netutil.is_happ_only_header("routing", "incy://routing/$b64")
+    assert netutil.is_happ_only_header("routing", "happ://routing/off")
+    assert netutil.is_happ_only_header("color-profile", "dark")
+}

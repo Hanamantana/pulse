@@ -1,0 +1,964 @@
+namespace injector;
+
+priv fn bytes_contains_str(hay: [u8], needle: str) -> bool {
+    let nb = std.bytes.of_str(needle)
+    let nlen = nb.len()
+    if nlen == 0u64 || hay.len < nlen {
+        return false
+    }
+    let f = nb[0u64]
+    let lim = hay.len - nlen + 1u64
+    for i in 0u64..lim {
+        if hay[i] != f {
+            continue
+        }
+        let ok = true
+        for j in 1u64..nlen {
+            if hay[i + j] != nb[j] {
+                ok = false
+                break
+            }
+        }
+        if ok {
+            return true
+        }
+    }
+    false
+}
+
+/// Fast O(N) byte pre-check: returns true if any ReplaceHost mount's name or alias
+/// appears in the raw upstream bytes. Avoids JSON/YAML parsing when no anchor is present.
+pub fn body_mentions_any_anchor(body: [u8], spec: InjectorSpec) -> bool {
+    for h in spec.hosts {
+        if h.mode is .ReplaceHost {
+            if bytes_contains_str(body, h.name) {
+                return true
+            }
+            for al in h.aliases {
+                if bytes_contains_str(body, al) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn user_has_squad(matched_squads: [str], squad_uuid: str) -> bool {
+    if squad_uuid.is_empty() {
+        return true
+    }
+    for s in matched_squads {
+        if s == squad_uuid {
+            return true
+        }
+    }
+    false
+}
+
+priv fn str_in_list(list: [str], needle: str) -> bool {
+    for x in list {
+        if x == needle {
+            return true
+        }
+    }
+    false
+}
+
+
+priv fn is_dummy_xray_outbound(fields: [codec.JsonField]) -> bool {
+    let proto = codec.json_obj_get_str(fields, "protocol") ?? ""
+    if proto != "vless" && proto != "vmess" && proto != "trojan" {
+        return false
+    }
+    if codec.json_obj_get(fields, "settings") is .Some(.Obj(sf)) {
+        if codec.json_obj_get(sf.view_of(), "vnext") is .Some(.Arr(vnext)) {
+            if vnext.len() > 0u64 {
+                if vnext[0u64] is .Obj(vf) {
+                    let addr = codec.json_obj_get_str(vf.view_of(), "address") ?? ""
+                    let port = codec.json_obj_get_u64(vf.view_of(), "port") ?? 0u64
+                    if (addr == "0.0.0.0" || addr == "::") && port <= 1u64 {
+                        return true
+                    }
+                }
+            }
+        }
+        if codec.json_obj_get(sf.view_of(), "servers") is .Some(.Arr(srvs)) {
+            if srvs.len() > 0u64 {
+                if srvs[0u64] is .Obj(vf) {
+                    let addr = codec.json_obj_get_str(vf.view_of(), "address") ?? ""
+                    let port = codec.json_obj_get_u64(vf.view_of(), "port") ?? 0u64
+                    if (addr == "0.0.0.0" || addr == "::") && port <= 1u64 {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn is_xray_utility_outbound(fields: [codec.JsonField]) -> bool {
+    let proto = codec.json_obj_get_str(fields, "protocol") ?? ""
+    proto == "freedom" || proto == "blackhole" || proto == "dns"
+}
+
+pub fn apply_xray_mount(
+    move profiles: codec.JsonVal,
+    mount: HostMountSpec,
+    action: TrustAction,
+    move payload_opt: Option<SourcePayload>,
+    move base_template: Option<codec.JsonVal>,
+    template_remark: str,
+) -> (codec.JsonVal, bool) {
+    let arr = match move profiles {
+        .Arr(items) => items,
+        other => return (other, false),
+    }
+
+    match action {
+        .Keep => return (codec.JsonVal.Arr(arr), false),
+        .Drop => {
+            let kept: Vec<codec.JsonVal> = []
+            let changed = false
+            for prof in move arr {
+                let drop_prof = match prof {
+                    .Obj(pf) => {
+                        let rem = codec.json_obj_get_str(pf.view_of(), "remarks") ?? ""
+                        mount.matches_host_name(rem)
+                    },
+                    _ => false,
+                }
+                if drop_prof {
+                    changed = true
+                    continue
+                }
+                match move prof {
+                    .Obj(pfields) => {
+                        let has_tag = false
+                        if codec.json_obj_get(pfields.view_of(), "outbounds") is .Some(.Arr(obs)) {
+                            for ob in obs {
+                                if ob is .Obj(of) {
+                                    let t = codec.json_obj_get_str(of.view_of(), "tag") ?? ""
+                                    if mount.matches_host_name(t) {
+                                        has_tag = true
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                        if has_tag {
+                            if codec.json_obj_take(mut pfields, "outbounds") is .Some(.Arr(obs)) {
+                                let new_obs: Vec<codec.JsonVal> = []
+                                for ob in move obs {
+                                    let drop_ob = match ob {
+                                        .Obj(of) => mount.matches_host_name(codec.json_obj_get_str(of.view_of(), "tag") ?? ""),
+                                        _ => false,
+                                    }
+                                    if drop_ob {
+                                        changed = true
+                                    } else {
+                                        new_obs.push(move ob)
+                                    }
+                                }
+                                codec.json_obj_set(mut pfields, "outbounds", codec.JsonVal.Arr(new_obs))
+                            }
+                        }
+                        kept.push(codec.JsonVal.Obj(pfields))
+                    },
+                    other => kept.push(move other),
+                }
+            }
+            return (codec.JsonVal.Arr(kept), changed)
+        },
+        .UseSource(_) => (),
+    }
+
+    let .Some(payload) = move payload_opt else {
+        return (codec.JsonVal.Arr(arr), false)
+    }
+    if payload.xray_outbounds.len() == 0u64 {
+        return (codec.JsonVal.Arr(arr), false)
+    }
+
+    match mount.mode {
+        .ReplaceHost => {
+            let matched_idx: Option<u64> = .None
+            for i in 0u64..arr.len() {
+                let is_m = match arr[i] {
+                    .Obj(pf) => mount.matches_host_name(codec.json_obj_get_str(pf.view_of(), "remarks") ?? ""),
+                    _ => false,
+                }
+                if is_m {
+                    matched_idx = .Some(i)
+                    break
+                }
+            }
+
+            if matched_idx is .Some(idx) {
+                let .Obj(pf) = std.mem.replace(mut arr[idx], codec.JsonVal.Null) else {
+                    return (codec.JsonVal.Arr(arr), false)
+                }
+                let merged_obs: Vec<codec.JsonVal> = payload.xray_outbounds
+                if codec.json_obj_take(mut pf, "outbounds") is .Some(.Arr(existing)) {
+                    for ob in move existing {
+                        let keep_it = match ob {
+                            .Obj(of) => {
+                                if is_dummy_xray_outbound(of.view_of()) {
+                                    false
+                                } else if mount.xray.strategy is .ReplaceOutbounds {
+                                    is_xray_utility_outbound(of.view_of())
+                                } else {
+                                    true
+                                }
+                            },
+                            _ => !(mount.xray.strategy is .ReplaceOutbounds),
+                        }
+                        if keep_it {
+                            merged_obs.push(move ob)
+                        }
+                    }
+                }
+                codec.json_obj_set(mut pf, "outbounds", codec.JsonVal.Arr(merged_obs))
+                if !mount.xray.remarks.is_empty() && mount.xray.remarks != mount.name {
+                    codec.json_obj_set(mut pf, "remarks", codec.JsonVal.Str(mount.xray.remarks.clone()))
+                }
+                arr[idx] = codec.JsonVal.Obj(pf)
+                return (codec.JsonVal.Arr(arr), true)
+            }
+
+            let replaced_tag = false
+            for i in 0u64..arr.len() {
+                let has_tag = match arr[i] {
+                    .Obj(pf) => {
+                        let fnd = false
+                        if codec.json_obj_get(pf.view_of(), "outbounds") is .Some(.Arr(obs)) {
+                            for ob in obs {
+                                if ob is .Obj(of) {
+                                    if mount.matches_host_name(codec.json_obj_get_str(of.view_of(), "tag") ?? "") {
+                                        fnd = true
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                        fnd
+                    },
+                    _ => false,
+                }
+                if has_tag {
+                    let .Obj(pf) = std.mem.replace(mut arr[i], codec.JsonVal.Null) else { continue }
+                    if codec.json_obj_take(mut pf, "outbounds") is .Some(.Arr(existing)) {
+                        let new_obs: Vec<codec.JsonVal> = []
+                        for ob in move existing {
+                            let is_anchor = match ob {
+                                .Obj(of) => mount.matches_host_name(codec.json_obj_get_str(of.view_of(), "tag") ?? ""),
+                                _ => false,
+                            }
+                            if is_anchor {
+                                for inj in payload.xray_outbounds {
+                                    new_obs.push(inj.clone())
+                                }
+                                replaced_tag = true
+                            } else {
+                                new_obs.push(move ob)
+                            }
+                        }
+                        codec.json_obj_set(mut pf, "outbounds", codec.JsonVal.Arr(new_obs))
+                    }
+                    arr[i] = codec.JsonVal.Obj(pf)
+                }
+            }
+            (codec.JsonVal.Arr(arr), replaced_tag)
+        },
+        .Append => {
+            let base_fields: Vec<codec.JsonField> = match move base_template {
+                .Some(.Obj(bf)) => bf,
+                _ => {
+                    if arr.len() > 0u64 {
+                        if arr[0u64] is .Obj(bf) { bf.clone() } else { [] }
+                    } else {
+                        []
+                    }
+                },
+            }
+            let merged_obs: Vec<codec.JsonVal> = payload.xray_outbounds
+            if codec.json_obj_take(mut base_fields, "outbounds") is .Some(.Arr(existing)) {
+                merged_obs.append_move(move existing)
+            }
+            codec.json_obj_set(mut base_fields, "outbounds", codec.JsonVal.Arr(merged_obs))
+            let rem = if !template_remark.is_empty() {
+                template_remark
+            } else if !mount.xray.remarks.is_empty() {
+                mount.xray.remarks.clone()
+            } else {
+                mount.name.clone()
+            }
+            if !rem.is_empty() {
+                codec.json_obj_set(mut base_fields, "remarks", codec.JsonVal.Str(rem))
+            }
+            arr.push(codec.JsonVal.Obj(base_fields))
+            (codec.JsonVal.Arr(arr), true)
+        },
+    }
+}
+
+
+priv fn insert_after_str_inplace(mut list: Vec<codec.JsonVal>, anchor: str, val: str) {
+    if !anchor.is_empty() {
+        for i in 0u64..list.len() {
+            if list[i] is .Str(s) && s == anchor {
+                list.insert(i + 1u64, codec.JsonVal.Str(val.clone())) ?? list.push(codec.JsonVal.Str(val.clone()))
+                return
+            }
+        }
+    }
+    list.push(codec.JsonVal.Str(val.clone()))
+}
+
+priv fn weave_mihomo_group(mut groups: Vec<codec.JsonVal>, target_name: str, after: str, group_name: str, make_bridge: bool) {
+    for i in 0u64..groups.len() {
+        let matched = match groups[i] {
+            .Obj(gfields) => (codec.json_obj_get_str(gfields.view_of(), "name") ?? "") == target_name,
+            _ => false,
+        }
+        if !matched { continue }
+        let .Obj(gf) = std.mem.replace(mut groups[i], codec.JsonVal.Null) else { return }
+        if codec.json_obj_take(mut gf, "proxies") is .Some(.Arr(plist)) {
+            insert_after_str_inplace(mut plist, after, group_name)
+            codec.json_obj_set(mut gf, "proxies", codec.JsonVal.Arr(plist))
+            if make_bridge {
+                codec.json_obj_set(mut gf, "type", codec.JsonVal.Str("fallback"))
+                if codec.json_obj_get(gf.view_of(), "url").is_none() {
+                    codec.json_obj_set(mut gf, "url", codec.JsonVal.Str(config.HEALTH_CHECK_URL))
+                }
+                if codec.json_obj_get(gf.view_of(), "interval").is_none() {
+                    codec.json_obj_set(mut gf, "interval", codec.json_int(300u64))
+                }
+            }
+        }
+        groups[i] = codec.JsonVal.Obj(gf)
+        return
+    }
+}
+
+priv fn build_mihomo_group_obj(group_name: str, target: MihomoTargetSpec, move names: Vec<codec.JsonVal>) -> codec.JsonVal {
+    let gtype = match target.group_mode {
+        .UrlTest => "url-test",
+        .Fallback => "fallback",
+        .Select => "select",
+        .Inline => "url-test",
+    }
+    let fields: Vec<codec.JsonField> = [
+        codec.JsonField { key: "name", value: codec.JsonVal.Str(group_name.clone()) },
+        codec.JsonField { key: "type", value: codec.JsonVal.Str(gtype) },
+    ]
+    if !(target.group_mode is .Select) {
+        fields.push(codec.JsonField { key: "url", value: codec.JsonVal.Str(target.url.clone()) })
+        fields.push(codec.JsonField { key: "interval", value: codec.json_int(target.interval) })
+        if target.group_mode is .UrlTest {
+            fields.push(codec.JsonField { key: "tolerance", value: codec.json_int(target.tolerance) })
+        }
+    }
+    if target.hidden {
+        fields.push(codec.JsonField { key: "hidden", value: codec.JsonVal.Bool(true) })
+    }
+    fields.push(codec.JsonField { key: "proxies", value: codec.JsonVal.Arr(names) })
+    codec.JsonVal.Obj(fields)
+}
+
+priv fn rewrite_mihomo_group_refs(mut groups: Vec<codec.JsonVal>, mount: HostMountSpec, repl_names: [codec.JsonVal]) -> bool {
+    let changed = false
+    for i in 0u64..groups.len() {
+        let needs_edit = match groups[i] {
+            .Obj(gfields) => {
+                let fnd = false
+                if codec.json_obj_get(gfields.view_of(), "proxies") is .Some(.Arr(plist)) {
+                    for p in plist {
+                        if p is .Str(ps) && mount.matches_host_name(ps) {
+                            fnd = true
+                            break
+                        }
+                    }
+                }
+                fnd
+            },
+            _ => false,
+        }
+        if !needs_edit { continue }
+        let .Obj(gf) = std.mem.replace(mut groups[i], codec.JsonVal.Null) else { continue }
+        if codec.json_obj_take(mut gf, "proxies") is .Some(.Arr(plist)) {
+            let new_list: Vec<codec.JsonVal> = []
+            for item in move plist {
+                let is_anchor = match item {
+                    .Str(ps) => mount.matches_host_name(ps),
+                    _ => false,
+                }
+                if is_anchor {
+                    changed = true
+                    for rn in repl_names {
+                        new_list.push(rn.clone())
+                    }
+                } else {
+                    new_list.push(move item)
+                }
+            }
+            codec.json_obj_set(mut gf, "proxies", codec.JsonVal.Arr(new_list))
+        }
+        groups[i] = codec.JsonVal.Obj(gf)
+    }
+    changed
+}
+
+pub fn apply_mihomo_mount(
+    move root: codec.JsonVal,
+    mount: HostMountSpec,
+    action: TrustAction,
+    move payload_opt: Option<SourcePayload>,
+) -> (codec.JsonVal, bool) {
+    let fields = match move root {
+        .Obj(fs) => fs,
+        other => return (other, false),
+    }
+
+    match action {
+        .Keep => return (codec.JsonVal.Obj(fields), false),
+        .Drop => {
+            let changed = false
+            if codec.json_obj_take(mut fields, "proxies") is .Some(.Arr(plist)) {
+                let kept: Vec<codec.JsonVal> = []
+                for p in move plist {
+                    let drop_it = match p {
+                        .Obj(pf) => mount.matches_host_name(codec.json_obj_get_str(pf.view_of(), "name") ?? ""),
+                        _ => false,
+                    }
+                    if drop_it {
+                        changed = true
+                    } else {
+                        kept.push(move p)
+                    }
+                }
+                codec.json_obj_set(mut fields, "proxies", codec.JsonVal.Arr(kept))
+            }
+            if codec.json_obj_take(mut fields, "proxy-groups") is .Some(.Arr(groups)) {
+                let empty_repl: Vec<codec.JsonVal> = []
+                if rewrite_mihomo_group_refs(mut groups, mount, empty_repl.view_of()) {
+                    changed = true
+                }
+                let kept_g: Vec<codec.JsonVal> = []
+                for g in move groups {
+                    let drop_g = match g {
+                        .Obj(gf) => mount.matches_host_name(codec.json_obj_get_str(gf.view_of(), "name") ?? ""),
+                        _ => false,
+                    }
+                    if drop_g {
+                        changed = true
+                    } else {
+                        kept_g.push(move g)
+                    }
+                }
+                codec.json_obj_set(mut fields, "proxy-groups", codec.JsonVal.Arr(kept_g))
+            }
+            return (codec.JsonVal.Obj(fields), changed)
+        },
+        .UseSource(_) => (),
+    }
+
+    let .Some(payload) = move payload_opt else {
+        return (codec.JsonVal.Obj(fields), false)
+    }
+    if payload.mihomo_proxies.len() == 0u64 {
+        return (codec.JsonVal.Obj(fields), false)
+    }
+
+    match mount.mode {
+        .ReplaceHost => {
+            let anchor_name = ""
+            let proxies: Vec<codec.JsonVal> = match codec.json_obj_take(mut fields, "proxies") {
+                .Some(.Arr(arr)) => arr,
+                _ => [],
+            }
+            let kept_proxies: Vec<codec.JsonVal> = []
+            for p in move proxies {
+                let is_anchor = match p {
+                    .Obj(pf) => {
+                        let nm = codec.json_obj_get_str(pf.view_of(), "name") ?? ""
+                        if mount.matches_host_name(nm) {
+                            if anchor_name.is_empty() { anchor_name = nm }
+                            true
+                        } else {
+                            false
+                        }
+                    },
+                    _ => false,
+                }
+                if !is_anchor {
+                    kept_proxies.push(move p)
+                }
+            }
+
+            if anchor_name.is_empty() {
+                let has_layout = mount.mihomo.layout.insertions.len() > 0u64 || mount.mihomo.layout.bridge.is_some()
+                if !has_layout {
+                    codec.json_obj_set(mut fields, "proxies", codec.JsonVal.Arr(kept_proxies))
+                    return (codec.JsonVal.Obj(fields), false)
+                }
+                kept_proxies.append_move(move payload.mihomo_proxies)
+                codec.json_obj_set(mut fields, "proxies", codec.JsonVal.Arr(kept_proxies))
+
+                let groups: Vec<codec.JsonVal> = match codec.json_obj_take(mut fields, "proxy-groups") {
+                    .Some(.Arr(arr)) => arr,
+                    _ => [],
+                }
+                for ins in mount.mihomo.layout.insertions {
+                    weave_mihomo_group(mut groups, ins.group, ins.after, mount.name, false)
+                }
+                if mount.mihomo.layout.bridge is .Some(br) {
+                    weave_mihomo_group(mut groups, br.group, br.after, mount.name, true)
+                }
+                if !(mount.mihomo.group_mode is .Inline) {
+                    let grp = build_mihomo_group_obj(mount.name.clone(), mount.mihomo, move payload.mihomo_names)
+                    groups.push(move grp)
+                }
+                codec.json_obj_set(mut fields, "proxy-groups", codec.JsonVal.Arr(groups))
+                return (codec.JsonVal.Obj(fields), true)
+            }
+
+            kept_proxies.append_move(move payload.mihomo_proxies)
+            codec.json_obj_set(mut fields, "proxies", codec.JsonVal.Arr(kept_proxies))
+
+            let groups: Vec<codec.JsonVal> = match codec.json_obj_take(mut fields, "proxy-groups") {
+                .Some(.Arr(arr)) => arr,
+                _ => [],
+            }
+            if mount.mihomo.group_mode is .Inline {
+                rewrite_mihomo_group_refs(mut groups, mount, payload.mihomo_names.view_of())
+            } else {
+                let grp = build_mihomo_group_obj(anchor_name, mount.mihomo, move payload.mihomo_names)
+                groups.push(move grp)
+            }
+            codec.json_obj_set(mut fields, "proxy-groups", codec.JsonVal.Arr(groups))
+            (codec.JsonVal.Obj(fields), true)
+        },
+        .Append => {
+            let proxies: Vec<codec.JsonVal> = match codec.json_obj_take(mut fields, "proxies") {
+                .Some(.Arr(arr)) => arr,
+                _ => [],
+            }
+            proxies.append_move(move payload.mihomo_proxies)
+            codec.json_obj_set(mut fields, "proxies", codec.JsonVal.Arr(proxies))
+
+            let groups: Vec<codec.JsonVal> = match codec.json_obj_take(mut fields, "proxy-groups") {
+                .Some(.Arr(arr)) => arr,
+                _ => [],
+            }
+            for ins in mount.mihomo.layout.insertions {
+                weave_mihomo_group(mut groups, ins.group, ins.after, mount.name, false)
+            }
+            if mount.mihomo.layout.bridge is .Some(br) {
+                weave_mihomo_group(mut groups, br.group, br.after, mount.name, true)
+            }
+            if !(mount.mihomo.group_mode is .Inline) {
+                let grp = build_mihomo_group_obj(mount.name.clone(), mount.mihomo, move payload.mihomo_names)
+                groups.push(move grp)
+            }
+            codec.json_obj_set(mut fields, "proxy-groups", codec.JsonVal.Arr(groups))
+            (codec.JsonVal.Obj(fields), true)
+        },
+    }
+}
+
+
+priv fn is_dummy_singbox_outbound(fields: [codec.JsonField]) -> bool {
+    let typ = codec.json_obj_get_str(fields, "type") ?? ""
+    if typ != "vless" && typ != "vmess" && typ != "trojan" {
+        return false
+    }
+    let srv = codec.json_obj_get_str(fields, "server") ?? ""
+    let port = codec.json_obj_get_u64(fields, "server_port") ?? 0u64
+    (srv == "0.0.0.0" || srv == "::") && port <= 1u64
+}
+
+priv fn selector_has_direct(list: [codec.JsonVal]) -> bool {
+    for item in list {
+        if item is .Str(s) && s == "direct" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn append_selector_tags_move(move list: Vec<codec.JsonVal>, drop: [str], extra: [str]) -> Vec<codec.JsonVal> {
+    let seen: Vec<str> = []
+    let out: Vec<codec.JsonVal> = []
+    for item in move list {
+        let drop_it = false
+        if item is .Str(s) {
+            if !s.is_empty() {
+                if str_in_list(drop, s) || str_in_list(seen.view_of(), s) {
+                    drop_it = true
+                } else {
+                    seen.push(s.clone())
+                }
+            }
+        }
+        if !drop_it {
+            out.push(move item)
+        }
+    }
+    for tag in extra {
+        if tag.is_empty() || str_in_list(seen.view_of(), tag) {
+            continue
+        }
+        seen.push(tag.clone())
+        out.push(codec.JsonVal.Str(tag.clone()))
+    }
+    out
+}
+
+priv fn rewrite_sb_selector_refs(mut obs: Vec<codec.JsonVal>, mount: HostMountSpec, repl_tags: [str]) -> bool {
+    let changed = false
+    for i in 0u64..obs.len() {
+        let needs_edit = match obs[i] {
+            .Obj(of) => {
+                let typ = codec.json_obj_get_str(of.view_of(), "type") ?? ""
+                if typ == "selector" || typ == "urltest" {
+                    let fnd = false
+                    if codec.json_obj_get(of.view_of(), "outbounds") is .Some(.Arr(list)) {
+                        for item in list {
+                            if item is .Str(s) && mount.matches_host_name(s) {
+                                fnd = true
+                                break
+                            }
+                        }
+                    }
+                    fnd
+                } else {
+                    false
+                }
+            },
+            _ => false,
+        }
+        if !needs_edit { continue }
+        let .Obj(of) = std.mem.replace(mut obs[i], codec.JsonVal.Null) else { continue }
+        if codec.json_obj_take(mut of, "outbounds") is .Some(.Arr(list)) {
+            let new_list: Vec<codec.JsonVal> = []
+            for item in move list {
+                let is_anchor = match item {
+                    .Str(s) => mount.matches_host_name(s),
+                    _ => false,
+                }
+                if is_anchor {
+                    changed = true
+                    for rt in repl_tags {
+                        new_list.push(codec.JsonVal.Str(rt.clone()))
+                    }
+                } else {
+                    new_list.push(move item)
+                }
+            }
+            codec.json_obj_set(mut of, "outbounds", codec.JsonVal.Arr(new_list))
+        }
+        obs[i] = codec.JsonVal.Obj(of)
+    }
+    changed
+}
+
+priv fn build_sb_group_obj(tag: str, target: SingBoxTargetSpec, tags: [str]) -> codec.JsonVal {
+    let tag_vals: Vec<codec.JsonVal> = []
+    for t in tags {
+        tag_vals.push(codec.JsonVal.Str(t.clone()))
+    }
+    match target.group_mode {
+        .Selector => codec.JsonVal.Obj([
+            codec.JsonField { key: "type", value: codec.JsonVal.Str("selector") },
+            codec.JsonField { key: "tag", value: codec.JsonVal.Str(tag.clone()) },
+            codec.JsonField { key: "outbounds", value: codec.JsonVal.Arr(tag_vals) },
+        ]),
+        _ => codec.JsonVal.Obj([
+            codec.JsonField { key: "type", value: codec.JsonVal.Str("urltest") },
+            codec.JsonField { key: "tag", value: codec.JsonVal.Str(tag.clone()) },
+            codec.JsonField { key: "outbounds", value: codec.JsonVal.Arr(tag_vals) },
+            codec.JsonField { key: "url", value: codec.JsonVal.Str(target.url.clone()) },
+            codec.JsonField { key: "interval", value: codec.JsonVal.Str(target.interval.clone()) },
+        ]),
+    }
+}
+
+pub fn apply_singbox_mount(
+    move root: codec.JsonVal,
+    mount: HostMountSpec,
+    action: TrustAction,
+    move payload_opt: Option<SourcePayload>,
+) -> (codec.JsonVal, bool) {
+    let fields = match move root {
+        .Obj(fs) => fs,
+        other => return (other, false),
+    }
+
+    match action {
+        .Keep => return (codec.JsonVal.Obj(fields), false),
+        .Drop => {
+            let changed = false
+            if codec.json_obj_take(mut fields, "outbounds") is .Some(.Arr(obs)) {
+                let kept: Vec<codec.JsonVal> = []
+                for ob in move obs {
+                    let drop_it = match ob {
+                        .Obj(of) => mount.matches_host_name(codec.json_obj_get_str(of.view_of(), "tag") ?? ""),
+                        _ => false,
+                    }
+                    if drop_it {
+                        changed = true
+                    } else {
+                        kept.push(move ob)
+                    }
+                }
+                let empty_repl: Vec<str> = []
+                if rewrite_sb_selector_refs(mut kept, mount, empty_repl.view_of()) {
+                    changed = true
+                }
+                codec.json_obj_set(mut fields, "outbounds", codec.JsonVal.Arr(kept))
+            }
+            return (codec.JsonVal.Obj(fields), changed)
+        },
+        .UseSource(_) => (),
+    }
+
+    let .Some(payload) = move payload_opt else {
+        return (codec.JsonVal.Obj(fields), false)
+    }
+    if payload.singbox_outbounds.len() == 0u64 {
+        return (codec.JsonVal.Obj(fields), false)
+    }
+
+    match mount.mode {
+        .ReplaceHost => {
+            let anchor_tag = ""
+            let obs: Vec<codec.JsonVal> = match codec.json_obj_take(mut fields, "outbounds") {
+                .Some(.Arr(arr)) => arr,
+                _ => [],
+            }
+            let kept: Vec<codec.JsonVal> = []
+            for ob in move obs {
+                let is_anchor = match ob {
+                    .Obj(of) => {
+                        let t = codec.json_obj_get_str(of.view_of(), "tag") ?? ""
+                        if mount.matches_host_name(t) {
+                            if anchor_tag.is_empty() { anchor_tag = t }
+                            true
+                        } else {
+                            false
+                        }
+                    },
+                    _ => false,
+                }
+                if !is_anchor {
+                    kept.push(move ob)
+                }
+            }
+            if anchor_tag.is_empty() {
+                codec.json_obj_set(mut fields, "outbounds", codec.JsonVal.Arr(kept))
+                return (codec.JsonVal.Obj(fields), false)
+            }
+
+            if mount.singbox.group_mode is .Inline {
+                rewrite_sb_selector_refs(mut kept, mount, payload.singbox_tags.view_of())
+                kept.append_move(move payload.singbox_outbounds)
+            } else {
+                kept.append_move(move payload.singbox_outbounds)
+                kept.push(build_sb_group_obj(anchor_tag, mount.singbox, payload.singbox_tags.view_of()))
+            }
+            codec.json_obj_set(mut fields, "outbounds", codec.JsonVal.Arr(kept))
+            (codec.JsonVal.Obj(fields), true)
+        },
+        .Append => {
+            let dummy_tags: Vec<str> = []
+            let kept: Vec<codec.JsonVal> = []
+            if codec.json_obj_take(mut fields, "outbounds") is .Some(.Arr(arr)) {
+                for raw_ob in move arr {
+                    let is_dummy = match raw_ob {
+                        .Obj(obf) => is_dummy_singbox_outbound(obf.view_of()),
+                        _ => false,
+                    }
+                    if is_dummy {
+                        if raw_ob is .Obj(obf) {
+                            if codec.json_obj_get_str(obf.view_of(), "tag") is .Some(t) {
+                                if !t.is_empty() { dummy_tags.push(t) }
+                            }
+                        }
+                        continue
+                    }
+                    kept.push(move raw_ob)
+                }
+            }
+            let orig_count = kept.len()
+            kept.append_move(move payload.singbox_outbounds)
+            if !(mount.singbox.group_mode is .Inline) && !mount.name.is_empty() && payload.singbox_tags.len() > 0u64 {
+                kept.push(build_sb_group_obj(mount.name.clone(), mount.singbox, payload.singbox_tags.view_of()))
+            }
+
+            let extra: Vec<str> = []
+            if !(mount.singbox.group_mode is .Inline) && !mount.name.is_empty() {
+                extra.push(mount.name.clone())
+            }
+            for t in move payload.singbox_tags {
+                extra.push(t)
+            }
+
+            for i in 0u64..orig_count {
+                let wants = match kept[i] {
+                    .Obj(obf) => {
+                        if (codec.json_obj_get_str(obf.view_of(), "type") ?? "") == "selector" {
+                            match codec.json_obj_get(obf.view_of(), "outbounds") {
+                                .Some(.Arr(list)) => !selector_has_direct(list.view_of()),
+                                _ => false,
+                            }
+                        } else {
+                            false
+                        }
+                    },
+                    _ => false,
+                }
+                if !wants { continue }
+                let .Obj(obf) = std.mem.replace(mut kept[i], codec.JsonVal.Null) else { continue }
+                if codec.json_obj_take(mut obf, "outbounds") is .Some(.Arr(list)) {
+                    let new_list = append_selector_tags_move(move list, dummy_tags.view_of(), extra.view_of())
+                    codec.json_obj_set(mut obf, "outbounds", codec.JsonVal.Arr(new_list))
+                }
+                kept[i] = codec.JsonVal.Obj(obf)
+            }
+
+            codec.json_obj_set(mut fields, "outbounds", codec.JsonVal.Arr(kept))
+            (codec.JsonVal.Obj(fields), true)
+        },
+    }
+}
+
+
+priv fn uri_fragment_name(line: str) -> str {
+    let (_, frag_opt) = split_once_u8(line.trim(), '#')
+    match frag_opt {
+        .Some(f) => netutil.percent_decode(f.trim()),
+        .None => "",
+    }
+}
+
+priv fn rewrite_uri_fragment(uri: str, new_frag: str) -> str {
+    if new_frag.is_empty() {
+        return uri.clone()
+    }
+    let (base, _) = split_once_u8(uri.trim(), '#')
+    "${base}#${netutil.url_path_escape(new_frag)}"
+}
+
+pub struct ResolvedMount {
+    pub mount: HostMountSpec,
+    pub action: TrustAction,
+    pub payload: Option<SourcePayload>,
+}
+
+pub fn apply_uri_mounts(body: [u8], mounts: [ResolvedMount]) -> (Vec<u8>, bool) {
+    if mounts.len == 0u64 || body.len == 0u64 {
+        return ([], false)
+    }
+    let text = std.text.from_utf8_slice(body) catch { std.Malformed { .. } => return ([], false) }
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return ([], false)
+    }
+    let was_b64 = false
+    let decoded = trimmed.clone()
+    if !trimmed.contains("://") {
+        let .Some(d) = try_decode_b64_str(trimmed) else { return ([], false) }
+        if !d.contains("://") {
+            return ([], false)
+        }
+        was_b64 = true
+        decoded = d
+    }
+
+    let out_lines: Vec<str> = []
+    let changed = false
+
+    for raw_line in decoded.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() { continue }
+        let frag = uri_fragment_name(line)
+        let handled = false
+        if !frag.is_empty() {
+            for rm in mounts {
+                if !rm.mount.uri.enabled { continue }
+                if rm.mount.mode is .ReplaceHost && rm.mount.matches_host_name(frag) {
+                    match rm.action {
+                        .Keep => (),
+                        .Drop => {
+                            handled = true
+                            changed = true
+                        },
+                        .UseSource(_) => {
+                            if rm.payload is .Some(p) {
+                                if p.uris.len() > 0u64 {
+                                    let idx: u64 = 1u64
+                                    for u in p.uris {
+                                        let rewritten = if !rm.mount.uri.tag_prefix.is_empty() {
+                                            rewrite_uri_fragment(u, "${rm.mount.uri.tag_prefix}${idx}")
+                                        } else {
+                                            u.clone()
+                                        }
+                                        out_lines.push(rewritten)
+                                        idx += 1u64
+                                    }
+                                    handled = true
+                                    changed = true
+                                }
+                            }
+                        },
+                    }
+                    break
+                }
+            }
+        }
+        if !handled {
+            out_lines.push(line)
+        }
+    }
+
+    for rm in mounts {
+        if !rm.mount.uri.enabled { continue }
+        if rm.mount.mode is .Append {
+            if rm.action is .UseSource(_) {
+                if rm.payload is .Some(p) {
+                    if p.uris.len() > 0u64 {
+                        let idx: u64 = 1u64
+                        for u in p.uris {
+                            let rewritten = if !rm.mount.uri.tag_prefix.is_empty() {
+                                rewrite_uri_fragment(u, "${rm.mount.uri.tag_prefix}${idx}")
+                            } else {
+                                u.clone()
+                            }
+                            out_lines.push(rewritten)
+                            idx += 1u64
+                        }
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+
+    if !changed {
+        return ([], false)
+    }
+
+    let joined = std.bytes.Bytes.with_capacity(body.len + 256u64)
+    for l in out_lines {
+        joined.push_str(l)
+        joined.push_byte('\n')
+    }
+    let raw_out = std.bytes.Bytes.into_vec(move joined)
+    if was_b64 {
+        let b64 = std.enc.base64_str(raw_out.view_of(), std.enc.Base64.Standard)
+        return (std.bytes.of_str(b64), true)
+    }
+    (raw_out, true)
+}

@@ -1,0 +1,278 @@
+namespace prober;
+
+@derive(std.Eq, std.Show)
+pub struct ProberError {
+    pub message: str,
+}
+
+pub struct XrayProc {
+    pub child: Option<std.sys.IoChild>,
+    pub port: u16,
+    pub secret: str,
+    pub topology_hash: u64,
+}
+
+pub fn XrayProc.empty() -> XrayProc {
+    XrayProc {
+        child: .None,
+        port: 0u16,
+        secret: "",
+        topology_hash: 0u64,
+    }
+}
+
+pub fn pick_free_local_port() -> u16 needs { std.sys.Net } fails { ProberError } {
+    let opts = std.sys.ListenOptions {
+        reuse_addr: true,
+        reuse_port: false,
+        backlog: 16i32,
+    }
+    let addr = std.sys.SocketAddr.V4 {
+        ip: std.sys.Ipv4Addr.LOCALHOST,
+        port: 0u16,
+    }
+    let fd = std.sys.Net.listen(addr, opts) catch {
+        e => fail ProberError { message: "failed to bind ephemeral loopback port: $e" }
+    }
+    let port = std.sys.Net.local_port(fd) catch {
+        e => {
+            std.sys.Net.close_quiet(move fd)
+            fail ProberError { message: "failed to read ephemeral port: $e" }
+        }
+    }
+    std.sys.Net.close_quiet(move fd)
+    if port == 0u16 {
+        fail ProberError { message: "OS assigned port 0" }
+    }
+    port
+}
+
+priv fn hex_nibble(n: u8) -> u8 {
+    if n < 10u8 { '0' + n } else { 'a' + (n - 10u8) }
+}
+
+pub fn gen_random_secret() -> str needs { std.sys.Random } {
+    let raw = std.sys.Random.bytes(16u64) catch {
+        _ => return "pulse-prober-fallback-secret"
+    }
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    for b in raw {
+        out.push_byte(hex_nibble((b >> 4u8) & 0x0fu8))
+        out.push_byte(hex_nibble(b & 0x0fu8))
+    }
+    out.to_str() catch { std.Malformed { .. } => "pulse-prober-fallback-secret" }
+}
+
+priv fn set_child(mut proc: XrayProc, move next: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    let old = std.mem.replace(mut proc.child, move next)
+    match move old {
+        .Some(c) => c.abort(),
+        .None => (),
+    }
+}
+
+pub fn XrayProc.stop(mut proc: XrayProc) needs { std.sys.Process } {
+    set_child(mut proc, .None)
+    proc.port = 0u16
+    proc.topology_hash = 0u64
+}
+
+pub fn XrayProc.close(move proc: XrayProc) needs { std.sys.Process } {
+    match move proc.child {
+        .Some(c) => c.abort(),
+        .None => (),
+    }
+}
+
+pub fn XrayProc.is_alive(mut proc: XrayProc) -> bool needs { std.sys.Process } {
+    let prev = std.mem.replace(mut proc.child, .None)
+    match move prev {
+        .None => false,
+        .Some(c) => {
+            let exited: Option<std.sys.Exit> = c.try_wait() catch { _ => .Some(std.sys.Exit.Unknown) }
+            if exited is .Some(_) {
+                c.abort()
+                proc.port = 0u16
+                proc.topology_hash = 0u64
+                return false
+            }
+            set_child(mut proc, .Some(move c))
+            true
+        },
+    }
+}
+
+priv fn try_tcp_probe_local(port: u16) -> bool needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.V4 {
+        ip: std.sys.Ipv4Addr.LOCALHOST,
+        port: port,
+    }
+    let ts = std.os.Timespec { sec: 0i64, nsec: 100_000_000i64 }
+    let fd_res: Result<std.os.Fd, std.sys.IoError> = try {
+        std.Result.Ok(std.sys.Net.connect(addr, .Some(ts))?)
+    } catch {
+        e => std.Result.Err(e)
+    }
+    match move fd_res {
+        std.Result.Ok(fd) => {
+            std.sys.Net.close_quiet(move fd)
+            true
+        },
+        std.Result.Err(_) => false,
+    }
+}
+
+/// Parses the major version number from `xray version` output (e.g. "Xray 26.12.22 ..." -> 26).
+pub fn parse_xray_major_version(version_out: str) -> u64 {
+    let idx_opt: Option<u64> = try { .Some(version_out.find("Xray ")?) } catch { std.NotFound { .. } => .None }
+    let start: u64 = match idx_opt {
+        .Some(i) => i + 5u64,
+        .None => return 26u64,
+    }
+    let bs = std.bytes.of_str(version_out)
+    let end = start
+    while end < bs.len() && bs[end] >= '0' && bs[end] <= '9' {
+        end += 1u64
+    }
+    if end == start {
+        return 26u64
+    }
+    let digits = std.text.from_utf8_slice(bs.view_of()[start..end]) catch { std.Malformed { .. } => return 26u64 }
+    std.num.parse_u64(digits) catch { _ => 26u64 }
+}
+
+/// Runs `<bin> version` once to detect whether Xray 26+ flat outbound settings are required.
+pub fn detect_xray_major_version(bin: str) -> u64 needs { std.sys.Process } {
+    let cmd = std.sys.command(bin)
+    std.sys.arg(mut cmd, "version")
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch { _ => return 26u64 }
+    let out_buf = std.bytes.Bytes.with_capacity(256u64)
+    let _ = child.read_stdout_within(mut out_buf, 1_500_000_000u64) catch { _ => 0u64 }
+    child.abort()
+    let s = out_buf.to_str() catch { std.Malformed { .. } => return 26u64 }
+    parse_xray_major_version(s)
+}
+
+priv fn diagnose_xray_config_error(bin: str, cfg_json: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command(bin)
+    std.sys.arg(mut cmd, "run")
+    std.sys.arg(mut cmd, "-test")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "stdin:")
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch { _ => return "" }
+    let bs = std.bytes.of_str(cfg_json)
+    child.write_all(bs.view_of()) catch { _ => () }
+    child.close_stdin()
+    let err_buf = std.bytes.Bytes.with_capacity(1024u64)
+    let _ = child.read_stderr_within(mut err_buf, 1_500_000_000u64) catch { _ => 0u64 }
+    let _ = child.read_stdout_within(mut err_buf, 200_000_000u64) catch { _ => 0u64 }
+    child.abort()
+    let s = err_buf.to_str() catch { std.Malformed { .. } => "" }
+    let trimmed = s.trim()
+    let fidx: Option<u64> = try { .Some(trimmed.find("Failed to start:")?) } catch { std.NotFound { .. } => .None }
+    if fidx is .Some(fi) {
+        let tb = std.bytes.of_str(trimmed)
+        let sub = std.text.from_utf8_slice(tb.view_of()[fi..tb.len()]) catch { std.Malformed { .. } => trimmed }
+        trimmed = sub.trim()
+    }
+    if trimmed.len() > 500u64 {
+        let tb = std.bytes.of_str(trimmed)
+        return std.text.from_utf8_slice(tb.view_of()[0u64..500u64]) catch { std.Malformed { .. } => trimmed }
+    }
+    trimmed
+}
+
+/// Spawns `xray run -c stdin:` with an in-memory SOCKS5 probe configuration
+/// and waits up to 3s for its local SOCKS5 port to begin accepting connections.
+pub fn XrayProc.start(
+    mut proc: XrayProc,
+    bin: str,
+    targets: [ProbeTarget],
+    topo_hash: u64,
+    stop: std.sync.WaitFlag,
+) -> u16 needs { std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Random } fails { ProberError } {
+    proc.stop()
+    if targets.len == 0u64 {
+        return 0u16
+    }
+
+    let port = pick_free_local_port()?
+    let secret = gen_random_secret()
+    let cfg_json = build_xray_probe_config(port, secret, targets)
+
+    let cmd = std.sys.command(bin)
+    std.sys.arg(mut cmd, "run")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "stdin:")
+
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        e => fail ProberError { message: "failed to spawn xray ('$bin'): $e" }
+    }
+
+    let cfg_bytes = std.bytes.of_str(cfg_json)
+    child.write_all(cfg_bytes.view_of()) catch {
+        e => {
+            child.abort()
+            fail ProberError { message: "failed to write config to xray stdin: $e" }
+        }
+    }
+    child.close_stdin()
+
+    let deadline_ns = std.sys.Clock.now() + 3_000_000_000u64
+    let ready = false
+    while std.sys.Clock.now() < deadline_ns {
+        if stop.is_set() {
+            child.abort()
+            fail ProberError { message: "prober stopped while starting xray" }
+        }
+        let exited: Option<std.sys.Exit> = child.try_wait() catch { _ => .Some(std.sys.Exit.Unknown) }
+        if exited is .Some(ex) {
+            child.abort()
+            let diag = diagnose_xray_config_error(bin, cfg_json)
+            if !diag.is_empty() {
+                fail ProberError { message: "xray exited during startup ($ex): $diag" }
+            }
+            fail ProberError { message: "xray exited during startup ($ex)" }
+        }
+        if try_tcp_probe_local(port) {
+            ready = true
+            break
+        }
+        let _ = std.sync.WaitFlag.wait_timeout(stop, 30_000_000u64)
+    }
+
+    if !ready {
+        child.abort()
+        fail ProberError { message: "xray SOCKS5 inbound on 127.0.0.1:$port did not become ready within 3s" }
+    }
+
+    set_child(mut proc, .Some(move child))
+    proc.port = port
+    proc.secret = secret
+    proc.topology_hash = topo_hash
+    port
+}

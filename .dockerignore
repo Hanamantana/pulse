@@ -1,0 +1,9 @@
+.git
+.gitignore
+.blood
+.env
+.env.*
+pulse
+*.log
+README.md
+deploy/

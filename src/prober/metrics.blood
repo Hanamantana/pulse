@@ -1,0 +1,247 @@
+namespace prober;
+
+priv fn push_prom_label_val(mut out: std.bytes.Bytes, s: str) {
+    let bs = std.bytes.of_str(s)
+    for b in bs {
+        if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            ()
+        } else {
+            out.push_byte(b)
+        }
+    }
+}
+
+/// Formats built-in prober status in Prometheus text exposition format (0.0.4).
+pub fn render_prometheus_metrics(results: [injector.ProbeSourceResult]) -> str {
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+
+    out.push_str("# HELP pulse_prober_source_total Total nodes discovered in a builtin-checked source.\n")
+    out.push_str("# TYPE pulse_prober_source_total gauge\n")
+    for r in results {
+        out.push_str("pulse_prober_source_total{source=\"")
+        push_prom_label_val(mut out, r.source_name)
+        out.push_str("\"} ")
+        out.push_u64(r.nodes_total)
+        out.push_byte('\n')
+    }
+
+    out.push_str("# HELP pulse_prober_source_up_total Healthy nodes passing probe in a builtin-checked source.\n")
+    out.push_str("# TYPE pulse_prober_source_up_total gauge\n")
+    for r in results {
+        out.push_str("pulse_prober_source_up_total{source=\"")
+        push_prom_label_val(mut out, r.source_name)
+        out.push_str("\"} ")
+        out.push_u64(r.nodes_up)
+        out.push_byte('\n')
+    }
+
+    out.push_str("# HELP pulse_prober_source_min_latency_ms Minimum RTT in milliseconds across UP nodes in source.\n")
+    out.push_str("# TYPE pulse_prober_source_min_latency_ms gauge\n")
+    for r in results {
+        out.push_str("pulse_prober_source_min_latency_ms{source=\"")
+        push_prom_label_val(mut out, r.source_name)
+        out.push_str("\"} ")
+        out.push_u64(r.min_ms)
+        out.push_byte('\n')
+    }
+
+    out.push_str("# HELP pulse_prober_source_p50_latency_ms Median RTT in milliseconds across UP nodes in source.\n")
+    out.push_str("# TYPE pulse_prober_source_p50_latency_ms gauge\n")
+    for r in results {
+        out.push_str("pulse_prober_source_p50_latency_ms{source=\"")
+        push_prom_label_val(mut out, r.source_name)
+        out.push_str("\"} ")
+        out.push_u64(r.p50_ms)
+        out.push_byte('\n')
+    }
+
+    out.push_str("# HELP pulse_prober_node_up Whether a probed node passed its last check (1=up, 0=down).\n")
+    out.push_str("# TYPE pulse_prober_node_up gauge\n")
+    for r in results {
+        for st in r.stats {
+            out.push_str("pulse_prober_node_up{source=\"")
+            push_prom_label_val(mut out, r.source_name)
+            out.push_str("\",tag=\"")
+            push_prom_label_val(mut out, st.tag)
+            out.push_str("\",address=\"")
+            push_prom_label_val(mut out, st.address)
+            out.push_str("\"} ")
+            out.push_u64(if st.up { 1u64 } else { 0u64 })
+            out.push_byte('\n')
+        }
+    }
+
+    out.push_str("# HELP pulse_prober_node_latency_ms Last measured probe RTT in milliseconds for UP nodes.\n")
+    out.push_str("# TYPE pulse_prober_node_latency_ms gauge\n")
+    for r in results {
+        for st in r.stats {
+            if st.up {
+                out.push_str("pulse_prober_node_latency_ms{source=\"")
+                push_prom_label_val(mut out, r.source_name)
+                out.push_str("\",tag=\"")
+                push_prom_label_val(mut out, st.tag)
+                out.push_str("\",address=\"")
+                push_prom_label_val(mut out, st.address)
+                out.push_str("\"} ")
+                out.push_u64(st.latency_ms)
+                out.push_byte('\n')
+            }
+        }
+    }
+
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+priv fn send_all_metrics(fd: std.os.Fd, buf: std.bytes.Bytes, deadline_ns: u64) needs { std.sys.Net, std.sys.Clock } {
+    let off: u64 = 0u64
+    while off < buf.len() && std.sys.Clock.now() < deadline_ns {
+        let res: Result<u64, std.sys.IoError> = try {
+            std.Result.Ok(std.sys.Net.send_from(fd, buf, off)?)
+        } catch {
+            e => std.Result.Err(e)
+        }
+        match res {
+            std.Result.Ok(n) => {
+                if n == 0u64 { return }
+                off += n
+            },
+            std.Result.Err(e) => {
+                if e.kind is std.sys.IoKind.WouldBlock {
+                    std.sys.Clock.sleep(std.time.millis(2i64))
+                } else {
+                    return
+                }
+            },
+        }
+    }
+}
+
+priv fn handle_metrics_conn(
+    move fd: std.os.Fd,
+    probe_results: std.sync.Shared<std.sync.Mutex<Vec<injector.ProbeSourceResult>>>,
+) needs { std.sys.Net, std.sys.Clock } {
+    std.sys.Net.set_nonblocking(fd, true) catch { _ => () }
+    let deadline = std.sys.Clock.now() + 500_000_000u64
+    let rx = std.bytes.Bytes.with_capacity(512u64)
+    while rx.len() < 2048u64 && std.sys.Clock.now() < deadline {
+        let n_res: Result<u64, std.sys.IoError> = try {
+            std.Result.Ok(std.sys.Net.recv_upto(fd, mut rx, 512u64)?)
+        } catch {
+            e => std.Result.Err(e)
+        }
+        match n_res {
+            std.Result.Ok(n) => {
+                if n == 0u64 { break }
+                let rv = rx.view_of()
+                let has_nl = false
+                for b in rv {
+                    if b == '\n' { has_nl = true; break }
+                }
+                if has_nl { break }
+            },
+            std.Result.Err(e) => {
+                if e.kind is std.sys.IoKind.WouldBlock {
+                    std.sys.Clock.sleep(std.time.millis(5i64))
+                } else {
+                    break
+                }
+            },
+        }
+    }
+
+    let req_str = rx.to_str() catch { std.Malformed { .. } => "" }
+    let is_metrics = req_str.starts_with("GET /metrics ") || req_str.starts_with("GET /metrics?")
+
+    let resp = std.bytes.Bytes.with_capacity(1024u64)
+    if is_metrics {
+        let snap = std.sync.Shared.with_mutex(probe_results) { mut list => list.clone() }
+        let body = render_prometheus_metrics(snap.view_of())
+        resp.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: ")
+        resp.push_u64(body.len())
+        resp.push_str("\r\nConnection: close\r\n\r\n")
+        resp.push_str(body)
+    } else {
+        let body = "not found\n"
+        resp.push_str("HTTP/1.1 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ")
+        resp.push_u64(body.len())
+        resp.push_str("\r\nConnection: close\r\n\r\n")
+        resp.push_str(body)
+    }
+
+    send_all_metrics(fd, resp, std.sys.Clock.now() + 1_000_000_000u64)
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Optional standalone Prometheus `/metrics` listener (enabled only when METRICS_LISTEN_ADDR is set).
+pub fn run_metrics_server(
+    ip: u32,
+    port: u16,
+    listen_raw: str,
+    move probe_results: std.sync.Shared<std.sync.Mutex<Vec<injector.ProbeSourceResult>>>,
+    move stop_sh: std.sync.Shared<std.sync.WaitFlag>,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+    let addr = std.sys.SocketAddr.V4 {
+        ip: std.sys.Ipv4Addr.from_bits(ip),
+        port: port,
+    }
+    let opts = std.sys.ListenOptions {
+        reuse_addr: true,
+        reuse_port: false,
+        backlog: 32i32,
+    }
+    let listener_res: Result<std.os.Fd, std.sys.IoError> = try {
+        std.Result.Ok(std.sys.Net.listen(addr, opts)?)
+    } catch {
+        e => std.Result.Err(e)
+    }
+    match move listener_res {
+        std.Result.Err(e) => {
+            let err_s = "$e"
+            std.sys.Stdio.eprintln("{\"level\":\"error\",\"event\":\"metrics_listen_error\",\"addr\":${std.json.encode(listen_raw)},\"detail\":${std.json.encode(err_s)}}")
+            std.sync.Shared.release_mutex(move probe_results)
+            std.sync.Shared.release(move stop_sh)
+            return
+        },
+        std.Result.Ok(listener) => {
+            std.sys.Net.set_nonblocking(listener, true) catch { _ => () }
+            let url_s = "http://${listen_raw}/metrics"
+            std.sys.Stdio.eprintln("{\"level\":\"info\",\"event\":\"metrics_listen\",\"detail\":${std.json.encode(url_s)}}")
+            loop {
+                let stopped = std.sync.Shared.with(stop_sh) { sf => sf.is_set() }
+                if stopped {
+                    break
+                }
+                let acc_res: Result<std.os.Fd, std.sys.IoError> = try {
+                    std.Result.Ok(std.sys.Net.accept_nonblocking(listener)?)
+                } catch {
+                    e => std.Result.Err(e)
+                }
+                match move acc_res {
+                    std.Result.Ok(conn_fd) => {
+                        handle_metrics_conn(move conn_fd, probe_results)
+                    },
+                    std.Result.Err(e) => {
+                        if e.kind is std.sys.IoKind.WouldBlock {
+                            let _ = std.sync.Shared.with(stop_sh) { sf =>
+                                std.sync.WaitFlag.wait_timeout(sf, 50_000_000u64)
+                            }
+                        } else {
+                            let _ = std.sync.Shared.with(stop_sh) { sf =>
+                                std.sync.WaitFlag.wait_timeout(sf, 100_000_000u64)
+                            }
+                        }
+                    },
+                }
+            }
+            std.sys.Net.close_quiet(move listener)
+            std.sync.Shared.release_mutex(move probe_results)
+            std.sync.Shared.release(move stop_sh)
+        },
+    }
+}

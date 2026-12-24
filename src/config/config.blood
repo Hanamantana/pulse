@@ -1,0 +1,231 @@
+namespace config;
+
+pub const MAX_LINKED_SUBS: u64 = 16u64
+pub const MAX_BLOCKED_HWIDS: u64 = 64u64
+pub const MAX_UPSTREAM_BODY: u64 = 33_554_432u64
+pub const MAX_FEED_BODY: u64 = 8_388_608u64
+pub const MAX_DAT_BODY: u64 = 67_108_864u64
+pub const PANEL_TIMEOUT_MS: u64 = 5_000u64
+pub const HEALTH_CHECK_URL: str = "https://www.gstatic.com/generate_204"
+
+@derive(std.Eq, std.Show)
+pub struct ConfigError {
+    pub message: str,
+}
+
+pub struct MihomoInsertion {
+    pub group: str,
+    pub after: str,
+}
+
+pub struct MihomoBridge {
+    pub group: str,
+    pub after: str,
+}
+
+pub struct MihomoLayout {
+    pub insertions: Vec<MihomoInsertion>,
+    pub bridge: Option<MihomoBridge>,
+}
+
+pub struct Config {
+    pub remnawave_url: str,
+    pub remnawave_token: str,
+    pub listen_ip: u32,
+    pub listen_port: u16,
+    pub listen_raw: str,
+    pub trusted_proxies: Vec<netutil.Cidr>,
+    pub log_level: str,
+    pub expose_json: bool,
+    pub injectors_file: str,
+    pub subpage_config_uuid: str,
+    pub page_template_file: str,
+    pub page_title: str,
+    pub tv_base_url: str,
+    pub xray_bin: str,
+    pub metrics_listen_raw: str,
+    pub metrics_listen_ip: u32,
+    pub metrics_listen_port: u16,
+    pub sub_cache_max_bytes: u64,
+    pub sub_cache_ttl_secs: u64,
+    pub sub_cache_stale_tti_secs: u64,
+    pub sub_cache_breaker_secs: u64,
+}
+
+priv fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var(name) is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() {
+            return t
+        }
+    }
+    fallback.clone()
+}
+
+priv fn env_bool(name: str, fallback: bool) -> bool needs { std.sys.Env } {
+    let raw = netutil.ascii_lower(env_or(name, ""))
+    if raw.is_empty() {
+        return fallback
+    }
+    if raw == "true" || raw == "1" || raw == "yes" {
+        return true
+    }
+    if raw == "false" || raw == "0" || raw == "no" {
+        return false
+    }
+    fallback.clone()
+}
+
+priv fn env_u64(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
+    let raw = env_or(name, "")
+    if raw.is_empty() {
+        return fallback
+    }
+    std.num.parse_u64(raw) catch {
+        _ => fallback,
+    }
+}
+
+pub fn parse_byte_size(raw: str, fallback: u64) -> u64 {
+    let s = netutil.ascii_lower(raw.trim())
+    if s.is_empty() {
+        return fallback
+    }
+    let mult: u64 = 1u64
+    let num_str = s.clone()
+    if s.ends_with("gb") {
+        mult = 1_073_741_824u64
+        let b = std.bytes.of_str(s)
+        num_str = std.text.from_utf8_slice(b.view_of()[0u64..b.len() - 2u64]) catch { _ => return fallback }
+    } else if s.ends_with("g") {
+        mult = 1_073_741_824u64
+        let b = std.bytes.of_str(s)
+        num_str = std.text.from_utf8_slice(b.view_of()[0u64..b.len() - 1u64]) catch { _ => return fallback }
+    } else if s.ends_with("mb") {
+        mult = 1_048_576u64
+        let b = std.bytes.of_str(s)
+        num_str = std.text.from_utf8_slice(b.view_of()[0u64..b.len() - 2u64]) catch { _ => return fallback }
+    } else if s.ends_with("m") {
+        mult = 1_048_576u64
+        let b = std.bytes.of_str(s)
+        num_str = std.text.from_utf8_slice(b.view_of()[0u64..b.len() - 1u64]) catch { _ => return fallback }
+    } else if s.ends_with("kb") {
+        mult = 1_024u64
+        let b = std.bytes.of_str(s)
+        num_str = std.text.from_utf8_slice(b.view_of()[0u64..b.len() - 2u64]) catch { _ => return fallback }
+    } else if s.ends_with("k") {
+        mult = 1_024u64
+        let b = std.bytes.of_str(s)
+        num_str = std.text.from_utf8_slice(b.view_of()[0u64..b.len() - 1u64]) catch { _ => return fallback }
+    }
+    let val = std.num.parse_u64(num_str.trim()) catch { _ => return fallback }
+    val * mult
+}
+
+priv fn strip_trailing_slash(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let end = raw.len()
+    while end > 0u64 && raw[end - 1u64] == '/' {
+        end -= 1u64
+    }
+    if end == raw.len() {
+        return s.clone()
+    }
+    std.text.from_utf8_slice(raw.view_of()[0u64..end]) catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn parse_listen_addr(raw: str) -> (u32, u16) fails { ConfigError } {
+    let s = raw.trim()
+    let colon = s.find(":") catch {
+        NotFound { .. } => fail ConfigError { message: "LISTEN_ADDR must be host:port, got: $s" }
+    }
+    let bytes = std.bytes.of_str(s)
+    let host = std.text.from_utf8_slice(bytes.view_of()[0u64..colon]) catch {
+        std.Malformed { .. } => fail ConfigError { message: "invalid UTF-8 in LISTEN_ADDR host" }
+    }
+    let port_str = std.text.from_utf8_slice(bytes.view_of()[colon + 1u64..bytes.len()]) catch {
+        std.Malformed { .. } => fail ConfigError { message: "invalid UTF-8 in LISTEN_ADDR port" }
+    }
+    let port_u64 = std.num.parse_u64(port_str) catch {
+        std.Malformed { .. } => fail ConfigError { message: "invalid port in LISTEN_ADDR: $port_str" },
+        std.Overflow { .. } => fail ConfigError { message: "port overflow in LISTEN_ADDR: $port_str" },
+    }
+    if port_u64 == 0u64 || port_u64 > 65535u64 {
+        fail ConfigError { message: "LISTEN_ADDR port out of range 1..65535: $port_str" }
+    }
+    let ip: u32 = if host == "" || host == "0.0.0.0" {
+        0u32
+    } else if host == "localhost" || host == "127.0.0.1" {
+        0x7f000001u32
+    } else {
+        if netutil.parse_ipv4(host) is .Some(v) {
+            v
+        } else {
+            fail ConfigError { message: "LISTEN_ADDR host must be IPv4 or localhost, got: $host" }
+        }
+    }
+    (ip, port_u64.to_u16())
+}
+
+pub fn Config.from_env() -> Config needs { std.sys.Env } fails { ConfigError } {
+    let remnawave_url = strip_trailing_slash(env_or("REMNAWAVE_URL", ""))
+    if remnawave_url.is_empty() {
+        fail ConfigError { message: "REMNAWAVE_URL is required" }
+    }
+    if !remnawave_url.starts_with("http://") && !remnawave_url.starts_with("https://") {
+        fail ConfigError { message: "REMNAWAVE_URL must start with http:// or https://" }
+    }
+
+    let remnawave_token = env_or("REMNAWAVE_TOKEN", "")
+    let listen_raw = env_or("LISTEN_ADDR", "127.0.0.1:4000")
+    let (listen_ip, listen_port) = parse_listen_addr(listen_raw)?
+
+    let trusted_raw = env_or("TRUSTED_PROXIES", "127.0.0.0/8,::1/128")
+    let trusted_proxies = netutil.parse_cidr_list(trusted_raw)
+
+    let log_level = netutil.ascii_lower(env_or("LOG_LEVEL", "info"))
+    let expose_json = env_bool("EXPOSE_JSON", true)
+    let injectors_file = env_or("INJECTORS_FILE", "")
+    let subpage_uuid = env_or("SUBPAGE_CONFIG_UUID", "")
+    let page_tpl = env_or("PAGE_TEMPLATE_FILE", "")
+    let page_title = env_or("PAGE_TITLE", "Subscription")
+    let tv_base = strip_trailing_slash(env_or("TV_BASE_URL", "https://check.happ.su/sendtv"))
+    let xray_bin = env_or("XRAY_BIN", "/usr/local/bin/xray")
+    let metrics_raw = env_or("METRICS_LISTEN_ADDR", "")
+    let metrics_ip: u32 = 0u32
+    let metrics_port: u16 = 0u16
+    if !metrics_raw.is_empty() {
+        let (mip, mport) = parse_listen_addr(metrics_raw)?
+        metrics_ip = mip
+        metrics_port = mport
+    }
+
+    let sub_cache_max_bytes = parse_byte_size(env_or("SUB_CACHE_MAX_BYTES", ""), 268_435_456u64)
+    let sub_cache_ttl_secs = env_u64("SUB_CACHE_TTL_SECS", 60u64)
+    let sub_cache_stale_tti_secs = env_u64("SUB_CACHE_STALE_TTI_SECS", 86_400u64)
+    let sub_cache_breaker_secs = env_u64("SUB_CACHE_BREAKER_SECS", 10u64)
+
+    Config {
+        remnawave_url: remnawave_url,
+        remnawave_token: remnawave_token,
+        listen_ip: listen_ip,
+        listen_port: listen_port,
+        listen_raw: listen_raw,
+        trusted_proxies: trusted_proxies,
+        log_level: log_level,
+        expose_json: expose_json,
+        injectors_file: injectors_file,
+        subpage_config_uuid: subpage_uuid,
+        page_template_file: page_tpl,
+        page_title: page_title,
+        tv_base_url: tv_base,
+        xray_bin: xray_bin,
+        metrics_listen_raw: metrics_raw,
+        metrics_listen_ip: metrics_ip,
+        metrics_listen_port: metrics_port,
+        sub_cache_max_bytes: sub_cache_max_bytes,
+        sub_cache_ttl_secs: sub_cache_ttl_secs,
+        sub_cache_stale_tti_secs: sub_cache_stale_tti_secs,
+        sub_cache_breaker_secs: sub_cache_breaker_secs,
+    }
+}

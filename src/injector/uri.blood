@@ -1,0 +1,742 @@
+namespace injector;
+
+pub struct SourcePayload {
+    pub xray_outbounds: Vec<codec.JsonVal>,
+    pub singbox_outbounds: Vec<codec.JsonVal>,
+    pub singbox_tags: Vec<str>,
+    pub mihomo_proxies: Vec<codec.JsonVal>,
+    pub mihomo_names: Vec<codec.JsonVal>,
+    pub uris: Vec<str>,
+}
+
+pub fn SourcePayload.empty() -> SourcePayload {
+    SourcePayload {
+        xray_outbounds: [],
+        singbox_outbounds: [],
+        singbox_tags: [],
+        mihomo_proxies: [],
+        mihomo_names: [],
+        uris: [],
+    }
+}
+
+pub struct ParsedNode {
+    pub tag: str,
+    pub address: str,
+    pub port: u16,
+    pub network: str,
+    pub raw_uri: str,
+    pub xray_json: Option<codec.JsonVal>,
+    pub singbox_json: Option<codec.JsonVal>,
+    pub mihomo_json: Option<codec.JsonVal>,
+}
+
+priv fn split_once_u8(s: str, sep: u8) -> (str, Option<str>) {
+    let raw = std.bytes.of_str(s)
+    for i in 0u64..raw.len() {
+        if raw[i] == sep {
+            let left = std.text.from_utf8_slice(raw.view_of()[0u64..i]) catch { std.Malformed { .. } => return (s.clone(), .None) }
+            let right = std.text.from_utf8_slice(raw.view_of()[i + 1u64..raw.len()]) catch { std.Malformed { .. } => return (left, .None) }
+            return (left, .Some(right))
+        }
+    }
+    (s.clone(), .None)
+}
+
+priv fn is_placeholder_addr(addr: str) -> bool {
+    addr.is_empty() || addr == "0.0.0.0" || addr == "::" || addr == "::0"
+}
+
+priv fn parse_query_kv(query: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if query.is_empty() {
+        return out
+    }
+    let raw = std.bytes.of_str(query)
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= raw.len() {
+        if i == raw.len() || raw[i] == '&' {
+            if i > start {
+                let part = std.text.from_utf8_slice(raw.view_of()[start..i]) catch { std.Malformed { .. } => "" }
+                if !part.is_empty() {
+                    let (k, vopt) = split_once_u8(part, '=')
+                    let kl = netutil.ascii_lower(netutil.percent_decode(k.trim()))
+                    let v = match vopt {
+                        .Some(vs) => netutil.percent_decode(vs),
+                        .None => "",
+                    }
+                    out.push((kl, v))
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn query_get(kvs: [(str, str)], key: str) -> str {
+    for kv in kvs {
+        if kv.0 == key {
+            return kv.1.clone()
+        }
+    }
+    ""
+}
+
+priv fn parse_alpn_csv(raw_alpn: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if raw_alpn.is_empty() {
+        return out
+    }
+    let raw = std.bytes.of_str(raw_alpn)
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= raw.len() {
+        if i == raw.len() || raw[i] == ',' {
+            if i > start {
+                let item = std.text.from_utf8_slice(raw.view_of()[start..i]) catch { std.Malformed { .. } => "" }
+                let t = item.trim()
+                if !t.is_empty() {
+                    out.push(t)
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn bool_param(v: str) -> bool {
+    let l = netutil.ascii_lower(v.trim())
+    l == "1" || l == "true" || l == "yes"
+}
+
+priv fn parse_trojan_uri(line: str, tag: str) -> Option<ParsedNode> {
+    let s = line.trim()
+    if !s.starts_with("trojan://") {
+        return .None
+    }
+    let raw = std.bytes.of_str(s)
+    let rest = std.text.from_utf8_slice(raw.view_of()[9u64..raw.len()]) catch { std.Malformed { .. } => return .None }
+    let (without_frag, _) = split_once_u8(rest, '#')
+    let (authority, query_opt) = split_once_u8(without_frag, '?')
+    let (pass_raw, hp_opt) = split_once_u8(authority, '@')
+    let .Some(hp_raw) = hp_opt else { return .None }
+    let (hp, _) = split_once_u8(hp_raw, '/')
+    let password = netutil.percent_decode(pass_raw.trim())
+    if password.is_empty() {
+        return .None
+    }
+    let .Some((addr, port)) = netutil.parse_host_port(hp.trim()) else { return .None }
+    if is_placeholder_addr(addr) {
+        return .None
+    }
+
+    let kvs = match query_opt {
+        .Some(q) => parse_query_kv(q),
+        .None => [],
+    }
+    let net_raw = netutil.ascii_lower(query_get(kvs.view_of(), "type"))
+    let network = if net_raw.is_empty() { "tcp" } else { net_raw }
+    let sni = query_get(kvs.view_of(), "sni")
+    if sni.is_empty() {
+        sni = query_get(kvs.view_of(), "peer")
+    }
+    let fp = query_get(kvs.view_of(), "fp")
+    let insecure = bool_param(query_get(kvs.view_of(), "allowinsecure"))
+        || bool_param(query_get(kvs.view_of(), "insecure"))
+    let alpn = parse_alpn_csv(query_get(kvs.view_of(), "alpn"))
+    let ws_path = query_get(kvs.view_of(), "path")
+    let ws_host = query_get(kvs.view_of(), "host")
+    let grpc_service = query_get(kvs.view_of(), "servicename")
+
+    let x_tls: Vec<codec.JsonField> = []
+    if !sni.is_empty() {
+        x_tls.push(codec.JsonField { key: "serverName", value: codec.JsonVal.Str(sni.clone()) })
+    }
+    if !fp.is_empty() {
+        x_tls.push(codec.JsonField { key: "fingerprint", value: codec.JsonVal.Str(fp.clone()) })
+    }
+    if insecure {
+        x_tls.push(codec.JsonField { key: "allowInsecure", value: codec.JsonVal.Bool(true) })
+    }
+    if alpn.len() > 0u64 {
+        let av: Vec<codec.JsonVal> = []
+        for a in alpn { av.push(codec.JsonVal.Str(a.clone())) }
+        x_tls.push(codec.JsonField { key: "alpn", value: codec.JsonVal.Arr(av) })
+    }
+    let x_stream: Vec<codec.JsonField> = [
+        codec.JsonField { key: "network", value: codec.JsonVal.Str(network.clone()) },
+        codec.JsonField { key: "security", value: codec.JsonVal.Str("tls") },
+        codec.JsonField { key: "tlsSettings", value: codec.JsonVal.Obj(x_tls) },
+    ]
+    if network == "ws" {
+        let wf: Vec<codec.JsonField> = []
+        if !ws_path.is_empty() { wf.push(codec.JsonField { key: "path", value: codec.JsonVal.Str(ws_path.clone()) }) }
+        if !ws_host.is_empty() { wf.push(codec.JsonField { key: "host", value: codec.JsonVal.Str(ws_host.clone()) }) }
+        x_stream.push(codec.JsonField { key: "wsSettings", value: codec.JsonVal.Obj(wf) })
+    } else if network == "grpc" && !grpc_service.is_empty() {
+        x_stream.push(codec.JsonField {
+            key: "grpcSettings",
+            value: codec.JsonVal.Obj([codec.JsonField { key: "serviceName", value: codec.JsonVal.Str(grpc_service.clone()) }]),
+        })
+    }
+    let xray = codec.JsonVal.Obj([
+        codec.JsonField { key: "tag", value: codec.JsonVal.Str(tag.clone()) },
+        codec.JsonField { key: "protocol", value: codec.JsonVal.Str("trojan") },
+        codec.JsonField {
+            key: "settings",
+            value: codec.JsonVal.Obj([
+                codec.JsonField {
+                    key: "servers",
+                    value: codec.JsonVal.Arr([
+                        codec.JsonVal.Obj([
+                            codec.JsonField { key: "address", value: codec.JsonVal.Str(addr.clone()) },
+                            codec.JsonField { key: "port", value: codec.json_int(port.to_u64()) },
+                            codec.JsonField { key: "password", value: codec.JsonVal.Str(password.clone()) },
+                        ]),
+                    ]),
+                },
+            ]),
+        },
+        codec.JsonField { key: "streamSettings", value: codec.JsonVal.Obj(x_stream) },
+    ])
+
+    let sb_tls: Vec<codec.JsonField> = [codec.JsonField { key: "enabled", value: codec.JsonVal.Bool(true) }]
+    if !sni.is_empty() { sb_tls.push(codec.JsonField { key: "server_name", value: codec.JsonVal.Str(sni.clone()) }) }
+    if insecure { sb_tls.push(codec.JsonField { key: "insecure", value: codec.JsonVal.Bool(true) }) }
+    if !fp.is_empty() {
+        sb_tls.push(codec.JsonField {
+            key: "utls",
+            value: codec.JsonVal.Obj([
+                codec.JsonField { key: "enabled", value: codec.JsonVal.Bool(true) },
+                codec.JsonField { key: "fingerprint", value: codec.JsonVal.Str(fp.clone()) },
+            ]),
+        })
+    }
+    if alpn.len() > 0u64 {
+        let av: Vec<codec.JsonVal> = []
+        for a in alpn { av.push(codec.JsonVal.Str(a.clone())) }
+        sb_tls.push(codec.JsonField { key: "alpn", value: codec.JsonVal.Arr(av) })
+    }
+    let sb_fields: Vec<codec.JsonField> = [
+        codec.JsonField { key: "type", value: codec.JsonVal.Str("trojan") },
+        codec.JsonField { key: "tag", value: codec.JsonVal.Str(tag.clone()) },
+        codec.JsonField { key: "server", value: codec.JsonVal.Str(addr.clone()) },
+        codec.JsonField { key: "server_port", value: codec.json_int(port.to_u64()) },
+        codec.JsonField { key: "password", value: codec.JsonVal.Str(password.clone()) },
+        codec.JsonField { key: "tls", value: codec.JsonVal.Obj(sb_tls) },
+    ]
+    if network == "ws" {
+        let tf: Vec<codec.JsonField> = [codec.JsonField { key: "type", value: codec.JsonVal.Str("ws") }]
+        if !ws_path.is_empty() { tf.push(codec.JsonField { key: "path", value: codec.JsonVal.Str(ws_path.clone()) }) }
+        if !ws_host.is_empty() {
+            tf.push(codec.JsonField {
+                key: "headers",
+                value: codec.JsonVal.Obj([codec.JsonField { key: "Host", value: codec.JsonVal.Str(ws_host.clone()) }]),
+            })
+        }
+        sb_fields.push(codec.JsonField { key: "transport", value: codec.JsonVal.Obj(tf) })
+    } else if network == "grpc" && !grpc_service.is_empty() {
+        sb_fields.push(codec.JsonField {
+            key: "transport",
+            value: codec.JsonVal.Obj([
+                codec.JsonField { key: "type", value: codec.JsonVal.Str("grpc") },
+                codec.JsonField { key: "service_name", value: codec.JsonVal.Str(grpc_service.clone()) },
+            ]),
+        })
+    }
+    let sb = codec.JsonVal.Obj(sb_fields)
+
+    let mh_fields: Vec<codec.JsonField> = [
+        codec.JsonField { key: "name", value: codec.JsonVal.Str(tag.clone()) },
+        codec.JsonField { key: "type", value: codec.JsonVal.Str("trojan") },
+        codec.JsonField { key: "server", value: codec.JsonVal.Str(addr.clone()) },
+        codec.JsonField { key: "port", value: codec.json_int(port.to_u64()) },
+        codec.JsonField { key: "password", value: codec.JsonVal.Str(password.clone()) },
+        codec.JsonField { key: "udp", value: codec.JsonVal.Bool(true) },
+    ]
+    if !sni.is_empty() { mh_fields.push(codec.JsonField { key: "sni", value: codec.JsonVal.Str(sni.clone()) }) }
+    if insecure { mh_fields.push(codec.JsonField { key: "skip-cert-verify", value: codec.JsonVal.Bool(true) }) }
+    if !fp.is_empty() { mh_fields.push(codec.JsonField { key: "client-fingerprint", value: codec.JsonVal.Str(fp.clone()) }) }
+    if alpn.len() > 0u64 {
+        let av: Vec<codec.JsonVal> = []
+        for a in alpn { av.push(codec.JsonVal.Str(a.clone())) }
+        mh_fields.push(codec.JsonField { key: "alpn", value: codec.JsonVal.Arr(av) })
+    }
+    if network == "ws" {
+        mh_fields.push(codec.JsonField { key: "network", value: codec.JsonVal.Str("ws") })
+        let wf: Vec<codec.JsonField> = []
+        if !ws_path.is_empty() { wf.push(codec.JsonField { key: "path", value: codec.JsonVal.Str(ws_path.clone()) }) }
+        if !ws_host.is_empty() {
+            wf.push(codec.JsonField {
+                key: "headers",
+                value: codec.JsonVal.Obj([codec.JsonField { key: "Host", value: codec.JsonVal.Str(ws_host.clone()) }]),
+            })
+        }
+        if wf.len() > 0u64 { mh_fields.push(codec.JsonField { key: "ws-opts", value: codec.JsonVal.Obj(wf) }) }
+    } else if network == "grpc" && !grpc_service.is_empty() {
+        mh_fields.push(codec.JsonField { key: "network", value: codec.JsonVal.Str("grpc") })
+        mh_fields.push(codec.JsonField {
+            key: "grpc-opts",
+            value: codec.JsonVal.Obj([codec.JsonField { key: "grpc-service-name", value: codec.JsonVal.Str(grpc_service.clone()) }]),
+        })
+    }
+    let mh = codec.JsonVal.Obj(mh_fields)
+
+    .Some(ParsedNode {
+        tag: tag.clone(),
+        address: addr,
+        port: port,
+        network: network,
+        raw_uri: s,
+        xray_json: .Some(xray),
+        singbox_json: .Some(sb),
+        mihomo_json: .Some(mh),
+    })
+}
+
+priv fn try_decode_b64_str(s: str) -> Option<str> {
+    let clean = s.trim()
+    if clean.is_empty() {
+        return .None
+    }
+    let raw = std.bytes.of_str(clean)
+    let dec = std.enc.base64_decode_vec(raw.view_of(), std.enc.Base64.Standard) catch {
+        _ => std.enc.base64_decode_vec(raw.view_of(), std.enc.Base64.StandardNoPad) catch {
+            _ => std.enc.base64_decode_vec(raw.view_of(), std.enc.Base64.UrlNoPad) catch {
+                _ => return .None
+            }
+        }
+    }
+    let out = std.text.from_utf8_slice(dec.view_of()) catch { std.Malformed { .. } => return .None }
+    .Some(out)
+}
+
+priv fn parse_ss_uri(line: str, tag: str) -> Option<ParsedNode> {
+    let s = line.trim()
+    if !s.starts_with("ss://") {
+        return .None
+    }
+    let raw = std.bytes.of_str(s)
+    let rest = std.text.from_utf8_slice(raw.view_of()[5u64..raw.len()]) catch { std.Malformed { .. } => return .None }
+    let (without_frag, _) = split_once_u8(rest, '#')
+    let (main_part, _) = split_once_u8(without_frag, '?')
+
+    let userinfo = ""
+    let hp = ""
+    let (left, right_opt) = split_once_u8(main_part, '@')
+    match right_opt {
+        .Some(r) => {
+            hp = r.trim()
+            let (hp_clean, _) = split_once_u8(hp, '/')
+            hp = hp_clean
+            if left.contains(":") {
+                userinfo = netutil.percent_decode(left)
+            } else if try_decode_b64_str(left) is .Some(d) {
+                userinfo = d
+            } else {
+                return .None
+            }
+        },
+        .None => {
+            let .Some(decoded) = try_decode_b64_str(main_part) else { return .None }
+            let (u, h_opt) = split_once_u8(decoded, '@')
+            let .Some(h) = h_opt else { return .None }
+            userinfo = u
+            hp = h.trim()
+        },
+    }
+
+    let (method, pass_opt) = split_once_u8(userinfo, ':')
+    let .Some(password) = pass_opt else { return .None }
+    if method.is_empty() || password.is_empty() {
+        return .None
+    }
+    let .Some((addr, port)) = netutil.parse_host_port(hp) else { return .None }
+    if is_placeholder_addr(addr) {
+        return .None
+    }
+
+    let xray = codec.JsonVal.Obj([
+        codec.JsonField { key: "tag", value: codec.JsonVal.Str(tag.clone()) },
+        codec.JsonField { key: "protocol", value: codec.JsonVal.Str("shadowsocks") },
+        codec.JsonField {
+            key: "settings",
+            value: codec.JsonVal.Obj([
+                codec.JsonField {
+                    key: "servers",
+                    value: codec.JsonVal.Arr([
+                        codec.JsonVal.Obj([
+                            codec.JsonField { key: "address", value: codec.JsonVal.Str(addr.clone()) },
+                            codec.JsonField { key: "port", value: codec.json_int(port.to_u64()) },
+                            codec.JsonField { key: "method", value: codec.JsonVal.Str(method.clone()) },
+                            codec.JsonField { key: "password", value: codec.JsonVal.Str(password.clone()) },
+                        ]),
+                    ]),
+                },
+            ]),
+        },
+    ])
+
+    let sb = codec.JsonVal.Obj([
+        codec.JsonField { key: "type", value: codec.JsonVal.Str("shadowsocks") },
+        codec.JsonField { key: "tag", value: codec.JsonVal.Str(tag.clone()) },
+        codec.JsonField { key: "server", value: codec.JsonVal.Str(addr.clone()) },
+        codec.JsonField { key: "server_port", value: codec.json_int(port.to_u64()) },
+        codec.JsonField { key: "method", value: codec.JsonVal.Str(method.clone()) },
+        codec.JsonField { key: "password", value: codec.JsonVal.Str(password.clone()) },
+    ])
+
+    let mh = codec.JsonVal.Obj([
+        codec.JsonField { key: "name", value: codec.JsonVal.Str(tag.clone()) },
+        codec.JsonField { key: "type", value: codec.JsonVal.Str("ss") },
+        codec.JsonField { key: "server", value: codec.JsonVal.Str(addr.clone()) },
+        codec.JsonField { key: "port", value: codec.json_int(port.to_u64()) },
+        codec.JsonField { key: "cipher", value: codec.JsonVal.Str(method.clone()) },
+        codec.JsonField { key: "password", value: codec.JsonVal.Str(password.clone()) },
+        codec.JsonField { key: "udp", value: codec.JsonVal.Bool(true) },
+    ])
+
+    .Some(ParsedNode {
+        tag: tag.clone(),
+        address: addr,
+        port: port,
+        network: "tcp",
+        raw_uri: s,
+        xray_json: .Some(xray),
+        singbox_json: .Some(sb),
+        mihomo_json: .Some(mh),
+    })
+}
+
+priv fn parse_hysteria2_uri(line: str, tag: str) -> Option<ParsedNode> {
+    let s = line.trim()
+    let prefix_len: u64 = if s.starts_with("hysteria2://") {
+        12u64
+    } else if s.starts_with("hy2://") {
+        6u64
+    } else {
+        return .None
+    }
+    let raw = std.bytes.of_str(s)
+    let rest = std.text.from_utf8_slice(raw.view_of()[prefix_len..raw.len()]) catch { std.Malformed { .. } => return .None }
+    let (without_frag, _) = split_once_u8(rest, '#')
+    let (authority, query_opt) = split_once_u8(without_frag, '?')
+    let (pass_raw, hp_opt) = split_once_u8(authority, '@')
+    let .Some(hp_raw) = hp_opt else { return .None }
+    let (hp, _) = split_once_u8(hp_raw, '/')
+    let password = netutil.percent_decode(pass_raw.trim())
+    if password.is_empty() {
+        return .None
+    }
+    let .Some((addr, port)) = netutil.parse_host_port(hp.trim()) else { return .None }
+    if is_placeholder_addr(addr) {
+        return .None
+    }
+
+    let kvs = match query_opt {
+        .Some(q) => parse_query_kv(q),
+        .None => [],
+    }
+    let sni = query_get(kvs.view_of(), "sni")
+    let insecure = bool_param(query_get(kvs.view_of(), "insecure"))
+        || bool_param(query_get(kvs.view_of(), "allowinsecure"))
+    let obfs = query_get(kvs.view_of(), "obfs")
+    let obfs_pass = query_get(kvs.view_of(), "obfs-password")
+
+    let sb_tls: Vec<codec.JsonField> = [codec.JsonField { key: "enabled", value: codec.JsonVal.Bool(true) }]
+    if !sni.is_empty() { sb_tls.push(codec.JsonField { key: "server_name", value: codec.JsonVal.Str(sni.clone()) }) }
+    if insecure { sb_tls.push(codec.JsonField { key: "insecure", value: codec.JsonVal.Bool(true) }) }
+
+    let sb_fields: Vec<codec.JsonField> = [
+        codec.JsonField { key: "type", value: codec.JsonVal.Str("hysteria2") },
+        codec.JsonField { key: "tag", value: codec.JsonVal.Str(tag.clone()) },
+        codec.JsonField { key: "server", value: codec.JsonVal.Str(addr.clone()) },
+        codec.JsonField { key: "server_port", value: codec.json_int(port.to_u64()) },
+        codec.JsonField { key: "password", value: codec.JsonVal.Str(password.clone()) },
+        codec.JsonField { key: "tls", value: codec.JsonVal.Obj(sb_tls) },
+    ]
+    if !obfs.is_empty() {
+        let of: Vec<codec.JsonField> = [codec.JsonField { key: "type", value: codec.JsonVal.Str(obfs.clone()) }]
+        if !obfs_pass.is_empty() {
+            of.push(codec.JsonField { key: "password", value: codec.JsonVal.Str(obfs_pass.clone()) })
+        }
+        sb_fields.push(codec.JsonField { key: "obfs", value: codec.JsonVal.Obj(of) })
+    }
+
+    let mh_fields: Vec<codec.JsonField> = [
+        codec.JsonField { key: "name", value: codec.JsonVal.Str(tag.clone()) },
+        codec.JsonField { key: "type", value: codec.JsonVal.Str("hysteria2") },
+        codec.JsonField { key: "server", value: codec.JsonVal.Str(addr.clone()) },
+        codec.JsonField { key: "port", value: codec.json_int(port.to_u64()) },
+        codec.JsonField { key: "password", value: codec.JsonVal.Str(password.clone()) },
+    ]
+    if !sni.is_empty() { mh_fields.push(codec.JsonField { key: "sni", value: codec.JsonVal.Str(sni.clone()) }) }
+    if insecure { mh_fields.push(codec.JsonField { key: "skip-cert-verify", value: codec.JsonVal.Bool(true) }) }
+    if !obfs.is_empty() {
+        mh_fields.push(codec.JsonField { key: "obfs", value: codec.JsonVal.Str(obfs.clone()) })
+        if !obfs_pass.is_empty() {
+            mh_fields.push(codec.JsonField { key: "obfs-password", value: codec.JsonVal.Str(obfs_pass.clone()) })
+        }
+    }
+
+    .Some(ParsedNode {
+        tag: tag.clone(),
+        address: addr,
+        port: port,
+        network: "udp",
+        raw_uri: s,
+        xray_json: .None,
+        singbox_json: .Some(codec.JsonVal.Obj(sb_fields)),
+        mihomo_json: .Some(codec.JsonVal.Obj(mh_fields)),
+    })
+}
+
+pub fn parse_any_uri(line: str, tag: str) -> Option<ParsedNode> {
+    let s = line.trim()
+    if s.starts_with("vless://") {
+        let .Some(vn) = parse_vless_uri(s, tag) else { return .None }
+        let xj = vless_to_xray_json(vn)
+        let sbj = vless_to_singbox_json(vn)
+        let mhj = vless_to_mihomo_json(vn)
+        return .Some(ParsedNode {
+            tag: vn.tag,
+            address: vn.address,
+            port: vn.port,
+            network: vn.network,
+            raw_uri: s,
+            xray_json: .Some(xj),
+            singbox_json: sbj,
+            mihomo_json: mhj,
+        })
+    }
+    if s.starts_with("trojan://") {
+        return parse_trojan_uri(s, tag)
+    }
+    if s.starts_with("ss://") {
+        return parse_ss_uri(s, tag)
+    }
+    if s.starts_with("hysteria2://") || s.starts_with("hy2://") {
+        return parse_hysteria2_uri(s, tag)
+    }
+    .None
+}
+
+pub fn parsed_node_matches_filters(node: ParsedNode, excluded_transports: [str], allowed_subnets: [netutil.Cidr]) -> bool {
+    for ex in excluded_transports {
+        if netutil.ascii_eq_ignore_case(node.network, ex) {
+            return false
+        }
+    }
+    if allowed_subnets.len > 0u64 {
+        let .Some(ip) = netutil.parse_ip(node.address) else { return false }
+        return netutil.cidrs_match(allowed_subnets, ip)
+    }
+    true
+}
+
+pub fn decode_maybe_base64_feed(raw_text: str) -> str {
+    let t = raw_text.trim()
+    if t.contains("://") {
+        return t
+    }
+    if try_decode_b64_str(t) is .Some(decoded) {
+        if decoded.contains("://") {
+            return decoded
+        }
+    }
+    t
+}
+
+pub fn parse_uri_lines_to_nodes(
+    raw_text: str,
+    tag_prefix: str,
+    excluded_transports: [str],
+    allowed_subnets: [netutil.Cidr],
+    max_nodes: u64,
+) -> Vec<ParsedNode> {
+    let decoded = decode_maybe_base64_feed(raw_text)
+    let pfx = if tag_prefix.is_empty() { "proxy" } else { tag_prefix }
+    let out: Vec<ParsedNode> = []
+    let idx: u64 = 1u64
+    for line in decoded.lines() {
+        if max_nodes > 0u64 && out.len() >= max_nodes {
+            break
+        }
+        let tag = "${pfx}-${idx}"
+        if parse_any_uri(line, tag) is .Some(node) {
+            if parsed_node_matches_filters(node, excluded_transports, allowed_subnets) {
+                out.push(move node)
+                idx += 1u64
+            }
+        }
+    }
+    out
+}
+
+pub fn filter_parsed_nodes_by_checker(nodes: [ParsedNode], snap: CheckerSnapshot) -> Vec<ParsedNode> {
+    if snap.online.len() == 0u64 {
+        let out: Vec<ParsedNode> = []
+        for n in nodes { out.push(n.clone()) }
+        return out
+    }
+    let out: Vec<ParsedNode> = []
+    for n in nodes {
+        let key = "${n.address}:${n.port}"
+        if snap.online.get_view(key).is_some() {
+            out.push(n.clone())
+        }
+    }
+    out
+}
+
+pub fn nodes_to_payload(nodes: [ParsedNode]) -> SourcePayload {
+    let xray_obs: Vec<codec.JsonVal> = []
+    let sb_obs: Vec<codec.JsonVal> = []
+    let sb_tags: Vec<str> = []
+    let mh_proxies: Vec<codec.JsonVal> = []
+    let mh_names: Vec<codec.JsonVal> = []
+    let uris: Vec<str> = []
+
+    for n in nodes {
+        if n.xray_json is .Some(xj) {
+            xray_obs.push(codec.JsonVal.Raw(codec.json_stringify_str(xj)))
+        }
+        if n.singbox_json is .Some(sbj) {
+            sb_obs.push(codec.JsonVal.Raw(codec.json_stringify_str(sbj)))
+            sb_tags.push(n.tag.clone())
+        }
+        if n.mihomo_json is .Some(mhj) {
+            mh_proxies.push(codec.JsonVal.Raw(codec.json_stringify_str(mhj)))
+            mh_names.push(codec.JsonVal.Str(n.tag.clone()))
+        }
+        if !n.raw_uri.is_empty() {
+            uris.push(n.raw_uri.clone())
+        }
+    }
+    SourcePayload {
+        xray_outbounds: xray_obs,
+        singbox_outbounds: sb_obs,
+        singbox_tags: sb_tags,
+        mihomo_proxies: mh_proxies,
+        mihomo_names: mh_names,
+        uris: uris,
+    }
+}
+
+priv fn is_sb_utility_type(typ: str) -> bool {
+    typ == "direct" || typ == "block" || typ == "dns" || typ == "selector" || typ == "urltest"
+}
+
+priv fn is_xray_utility_proto(proto: str) -> bool {
+    proto == "freedom" || proto == "blackhole" || proto == "dns"
+}
+
+/// Extract reusable outbounds/proxies/URIs from an external subscription body
+/// (supports Xray JSON, sing-box JSON, Mihomo YAML, and Base64/plain URI lists).
+pub fn parse_sub_body_to_payload(body: [u8], tag_prefix: str, max_nodes: u64) -> SourcePayload {
+    let text = std.text.from_utf8_slice(body) catch { std.Malformed { .. } => return SourcePayload.empty() }
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return SourcePayload.empty()
+    }
+    let tb = std.bytes.of_str(trimmed)
+    let first = tb[0u64]
+
+    if first == '[' {
+        let parsed_arr = codec.json_parse(tb.view_of()) catch { _ => codec.JsonVal.Null }
+        if parsed_arr is .Arr(profiles) {
+            let xray_obs: Vec<codec.JsonVal> = []
+            for prof in profiles {
+                if prof is .Obj(pf) {
+                    if codec.json_obj_get(pf.view_of(), "outbounds") is .Some(.Arr(obs)) {
+                        for ob in obs {
+                            if max_nodes > 0u64 && xray_obs.len() >= max_nodes { break }
+                            if ob is .Obj(of) {
+                                let proto = codec.json_obj_get_str(of.view_of(), "protocol") ?? ""
+                                if !proto.is_empty() && !is_xray_utility_proto(proto) {
+                                    xray_obs.push(codec.JsonVal.Raw(codec.json_stringify_str(ob)))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return SourcePayload {
+                xray_outbounds: xray_obs,
+                singbox_outbounds: [],
+                singbox_tags: [],
+                mihomo_proxies: [],
+                mihomo_names: [],
+                uris: [],
+            }
+        }
+    }
+
+    if first == '{' {
+        let parsed_obj = codec.json_parse(tb.view_of()) catch { _ => codec.JsonVal.Null }
+        if parsed_obj is .Obj(fields) {
+            if codec.json_obj_get(fields.view_of(), "outbounds") is .Some(.Arr(obs)) {
+                let sb_obs: Vec<codec.JsonVal> = []
+                let sb_tags: Vec<str> = []
+                for ob in obs {
+                    if max_nodes > 0u64 && sb_obs.len() >= max_nodes { break }
+                    if ob is .Obj(of) {
+                        let typ = codec.json_obj_get_str(of.view_of(), "type") ?? ""
+                        let tag = codec.json_obj_get_str(of.view_of(), "tag") ?? ""
+                        if !typ.is_empty() && !tag.is_empty() && !is_sb_utility_type(typ) {
+                            sb_obs.push(codec.JsonVal.Raw(codec.json_stringify_str(ob)))
+                            sb_tags.push(tag)
+                        }
+                    }
+                }
+                return SourcePayload {
+                    xray_outbounds: [],
+                    singbox_outbounds: sb_obs,
+                    singbox_tags: sb_tags,
+                    mihomo_proxies: [],
+                    mihomo_names: [],
+                    uris: [],
+                }
+            }
+        }
+    }
+
+    if trimmed.contains("proxies:") {
+        let ydoc_opt: Option<yaml.Doc> = try { .Some(yaml.parse_bytes(tb.view_of())?) } catch { _ => .None }
+        if ydoc_opt is .Some(ydoc) {
+            if codec.yaml_to_jsonval(ydoc) is .Some(.Obj(fields)) {
+                if codec.json_obj_get(fields.view_of(), "proxies") is .Some(.Arr(plist)) {
+                    let mh_proxies: Vec<codec.JsonVal> = []
+                    let mh_names: Vec<codec.JsonVal> = []
+                    for p in plist {
+                        if max_nodes > 0u64 && mh_proxies.len() >= max_nodes { break }
+                        if p is .Obj(pf) {
+                            if codec.json_obj_get_str(pf.view_of(), "name") is .Some(nm) {
+                                if !nm.is_empty() {
+                                    mh_proxies.push(codec.JsonVal.Raw(codec.json_stringify_str(p)))
+                                    mh_names.push(codec.JsonVal.Str(nm))
+                                }
+                            }
+                        }
+                    }
+                    return SourcePayload {
+                        xray_outbounds: [],
+                        singbox_outbounds: [],
+                        singbox_tags: [],
+                        mihomo_proxies: mh_proxies,
+                        mihomo_names: mh_names,
+                        uris: [],
+                    }
+                }
+            }
+        }
+    }
+
+    let nodes = parse_uri_lines_to_nodes(trimmed, tag_prefix, [], [], max_nodes)
+    nodes_to_payload(nodes.view_of())
+}

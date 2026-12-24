@@ -1,0 +1,204 @@
+namespace app;
+
+priv fn log_json_info(event: str, detail: str) needs { std.sys.Stdio } {
+    let line = "{\"level\":\"info\",\"event\":${std.json.encode(event)},\"detail\":${std.json.encode(detail)}}"
+    std.sys.Stdio.eprintln(line)
+}
+
+priv fn log_json_err(event: str, detail: str) needs { std.sys.Stdio } {
+    let line = "{\"level\":\"error\",\"event\":${std.json.encode(event)},\"detail\":${std.json.encode(detail)}}"
+    std.sys.Stdio.eprintln(line)
+}
+
+priv fn release_pulse_state(move state: std.sync.Shared<PulseState>) needs { std.sys.Net, std.sys.Poll } {
+    std.sync.Shared.release_with(move state) { move st =>
+        panel.PanelCache.close(move st.pcache)
+        injector.InjectorStore.close(move st.istore)
+        georoute.GeoStore.close(move st.gstore)
+        subscription.SubCache.close(move st.scache)
+        TvLimiter.close(move st.tv_limiter)
+    }
+}
+
+priv layer SignalTicker(watcher: std.sys.SignalWatcher): http.Ticker needs { std.sys.Signals } {
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        let sig_opt = std.sys.Signals.try_recv(watcher) catch { _ => .None }
+        if sig_opt is .Some(_) {
+            return http.TickAction.Stop
+        }
+        http.TickAction.Continue
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cfg = config.Config.from_env() catch {
+            e => {
+                log_json_err("config_error", e.message)
+                return 2u8
+            }
+        }
+        let client_cfg = panel.panel_client_config()
+        provide { http.DnsLookup, http.Client.Reactor(client_cfg) } {
+            let pcache = panel.PanelCache.new(cfg) catch {
+                e => {
+                    log_json_err("init_panel_cache_error", e.message)
+                    return 1u8
+                }
+            }
+            let istore = injector.InjectorStore.new(cfg) catch {
+                e => {
+                    log_json_err("init_injector_error", e.message)
+                    panel.PanelCache.close(move pcache)
+                    return 1u8
+                }
+            }
+            let gstore = georoute.GeoStore.new() catch {
+                e => {
+                    log_json_err("init_geostore_error", e.message)
+                    injector.InjectorStore.close(move istore)
+                    panel.PanelCache.close(move pcache)
+                    return 1u8
+                }
+            }
+            let scache = subscription.SubCache.new(cfg) catch {
+                e => {
+                    log_json_err("init_sub_cache_error", e.message)
+                    georoute.GeoStore.close(move gstore)
+                    injector.InjectorStore.close(move istore)
+                    panel.PanelCache.close(move pcache)
+                    return 1u8
+                }
+            }
+            let tv_limiter = TvLimiter.new() catch {
+                e => {
+                    log_json_err("init_tv_limiter_error", e.message)
+                    subscription.SubCache.close(move scache)
+                    georoute.GeoStore.close(move gstore)
+                    injector.InjectorStore.close(move istore)
+                    panel.PanelCache.close(move pcache)
+                    return 1u8
+                }
+            }
+
+            let listen_ip = cfg.listen_ip
+            let listen_port = cfg.listen_port
+            let listen_raw = cfg.listen_raw.clone()
+            let xray_bin = cfg.xray_bin.clone()
+            let metrics_ip = cfg.metrics_listen_ip
+            let metrics_port = cfg.metrics_listen_port
+            let metrics_raw = cfg.metrics_listen_raw.clone()
+
+            let (warm_srcs, warm_nodes) = istore.warm_all(std.sys.Clock.now())
+            if warm_srcs > 0u64 {
+                log_json_info("injectors_warm", "loaded ${warm_srcs} source(s), ${warm_nodes} node(s)")
+            }
+
+            let istore_for_prober = istore.share()
+            let probe_results_for_metrics = istore.probe_results.share()
+
+            let state = std.sync.Shared.new(PulseState {
+                cfg: cfg,
+                pcache: pcache,
+                istore: istore,
+                gstore: gstore,
+                scache: scache,
+                tv_limiter: tv_limiter,
+            })
+
+            let max_w = http.WorkerPool.max_workers()
+            let workers: u64 = if max_w > 12u64 { 12u64 } else if max_w > 0u64 { max_w } else { 8u64 }
+            let worker_cfg = http.WorkerConfig {
+                offload: http.OffloadOptions { max_in_flight: 256u64 },
+                workers: workers,
+                max_response_bytes: config.MAX_UPSTREAM_BODY,
+            }
+            let pool = http.WorkerPool.new(worker_cfg) catch {
+                _ => {
+                    log_json_err("worker_pool_error", "failed to start worker pool")
+                    injector.InjectorStore.release(move istore_for_prober)
+                    std.sync.Shared.release_mutex(move probe_results_for_metrics)
+                    release_pulse_state(move state)
+                    return 1u8
+                }
+            }
+            defer http.WorkerPool.release(move pool)
+
+            log_json_info("listen", "http://$listen_raw")
+
+            let opts = http.ServeOptions {
+                addr: listen_ip,
+                config: http.Config {
+                    max_body: 65_536u64,
+                    idle_ms: 30_000u64,
+                    write_ms: 30_000u64,
+                },
+                tick_ms: .Some(100u64),
+                drain_ms: 5_000u64,
+            }
+
+            let sig_watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term]) catch {
+                e => {
+                    log_json_err("signals_error", "$e")
+                    injector.InjectorStore.release(move istore_for_prober)
+                    std.sync.Shared.release_mutex(move probe_results_for_metrics)
+                    release_pulse_state(move state)
+                    return 1u8
+                }
+            }
+
+            let stop_flag = std.sync.Shared.new(std.sync.WaitFlag.new())
+
+            let state_for_workers = state.share()
+            provide { http.SseHub.None, SignalTicker(sig_watcher), http.PipeLane.None } {
+                provide { PulseWorker(state_for_workers), http.WorkerLane.FromPool(pool), PulseExchange } {
+                    scope {
+                        let wt: std.tasks.Task<(), std.tasks.NoError> = fork {
+                            let wp = pool.share()
+                            defer http.WorkerPool.release(move wp)
+                            wp.run()
+                        }
+                        let pt: std.tasks.Task<(), std.tasks.NoError> = fork {
+                            let ist = istore_for_prober.share()
+                            let sf = stop_flag.share()
+                            prober.run_prober_loop(xray_bin.clone(), move ist, move sf)
+                        }
+                        let mt: std.tasks.Task<(), std.tasks.NoError> = fork {
+                            if metrics_port > 0u16 {
+                                let pr = probe_results_for_metrics.share()
+                                let sf = stop_flag.share()
+                                prober.run_metrics_server(
+                                    metrics_ip,
+                                    metrics_port,
+                                    metrics_raw.clone(),
+                                    move pr,
+                                    move sf,
+                                )
+                            }
+                        }
+                        http.serve_exchange(listen_port, opts) catch {
+                            std.sys.IoError { path, kind } => log_json_err("server_io_error", path),
+                            e => log_json_err("route_conflict", "$e"),
+                        }
+                        std.sync.Shared.with(stop_flag) { sf =>
+                            std.sync.WaitFlag.notify_all(sf)
+                        }
+                        pool.close()
+                        std.tasks.Task.join_ok<()>(move wt)
+                        std.tasks.Task.join_ok<()>(move pt)
+                        std.tasks.Task.join_ok<()>(move mt)
+                    }
+                }
+                release_pulse_state(move state_for_workers)
+            }
+            std.sys.Signals.close(move sig_watcher) catch { _ => () }
+            injector.InjectorStore.release(move istore_for_prober)
+            std.sync.Shared.release_mutex(move probe_results_for_metrics)
+            std.sync.Shared.release_with(move stop_flag) { move sf =>
+                std.sync.WaitFlag.close(move sf)
+            }
+            release_pulse_state(move state)
+        }
+        0u8
+    }
+}

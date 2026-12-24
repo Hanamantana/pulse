@@ -1,0 +1,872 @@
+namespace panel;
+
+priv const PANEL_POOL_MAX_IDLE: u64 = 64u64
+priv const PANEL_POOL_IDLE_TTL_NS: u64 = 60_000_000_000u64
+priv const PANEL_MAX_RESP_HEAD: u64 = 65_536u64
+
+priv linear struct IdlePanelConn {
+    fd: std.os.Fd,
+    poller: std.sys.Poller,
+    since_ns: u64,
+}
+
+priv fn close_idle_panel_conn(move c: IdlePanelConn) needs { std.sys.Net, std.sys.Poll } {
+    let IdlePanelConn { fd, poller, since_ns: _ } = move c
+    std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Net.close_quiet(move fd)
+}
+
+pub struct PanelPool {
+    pub enabled: bool,
+    pub addr: std.sys.SocketAddr,
+    pub host_header: str,
+    pub base_path: str,
+    priv idle: std.sync.Mutex<Vec<IdlePanelConn>>,
+}
+
+pub fn PanelPool.new(remnawave_url: str) -> PanelPool {
+    let fallback_addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127u8, 0u8, 0u8, 1u8]), 80u16)
+    let parsed_opt: Option<http.Url> = try { .Some(http.parse_url(remnawave_url)?) } catch { _ => .None }
+    let .Some(u) = parsed_opt else {
+        return PanelPool {
+            enabled: false,
+            addr: fallback_addr,
+            host_header: "",
+            base_path: "",
+            idle: std.sync.Mutex.new(Vec.new_linear<IdlePanelConn>()),
+        }
+    }
+    if !(u.scheme is http.Scheme.Http) {
+        return PanelPool {
+            enabled: false,
+            addr: fallback_addr,
+            host_header: "",
+            base_path: "",
+            idle: std.sync.Mutex.new(Vec.new_linear<IdlePanelConn>()),
+        }
+    }
+    let ip_opt: Option<std.sys.IpAddr> = try { .Some(std.sys.IpAddr.parse(u.host)?) } catch { _ => .None }
+    let .Some(ip) = ip_opt else {
+        return PanelPool {
+            enabled: false,
+            addr: fallback_addr,
+            host_header: "",
+            base_path: "",
+            idle: std.sync.Mutex.new(Vec.new_linear<IdlePanelConn>()),
+        }
+    }
+    let addr = match ip {
+        std.sys.IpAddr.V4(v4) => std.sys.SocketAddr.V4 { ip: v4, port: u.port },
+        std.sys.IpAddr.V6(v6) => std.sys.SocketAddr.V6 { ip: v6, port: u.port, scope_id: 0u32 },
+    }
+    let host_header = if u.port == 80u16 {
+        u.host.clone()
+    } else {
+        match ip {
+            std.sys.IpAddr.V6(_) => "[${u.host}]:${u.port}",
+            std.sys.IpAddr.V4(_) => "${u.host}:${u.port}",
+        }
+    }
+    let base_path = if u.target == "/" {
+        ""
+    } else if u.target.ends_with("/") {
+        let bs = std.bytes.of_str(u.target)
+        std.text.from_utf8_slice(bs.view_of()[0u64..bs.len() - 1u64]) catch { std.Malformed { .. } => "" }
+    } else {
+        u.target.clone()
+    }
+    PanelPool {
+        enabled: true,
+        addr: addr,
+        host_header: host_header,
+        base_path: base_path,
+        idle: std.sync.Mutex.new(Vec.new_linear<IdlePanelConn>()),
+    }
+}
+
+pub fn PanelPool.close(move pool: PanelPool) needs { std.sys.Net, std.sys.Poll } {
+    let PanelPool { idle, .. } = move pool
+    let vec = std.sync.Mutex.into_inner(move idle)
+    Vec.drain_with(move vec) { move c => close_idle_panel_conn(move c) }
+}
+
+priv fn panel_pool_pop(pool: PanelPool, now_ns: u64) -> Option<IdlePanelConn> needs { std.sys.Net, std.sys.Poll } {
+    let popped: Option<IdlePanelConn> = std.sync.Mutex.with(pool.idle) { mut vec =>
+        loop {
+            let item = vec.pop_linear() catch { std.NotFound { .. } => break Option<IdlePanelConn>.None }
+            if now_ns >= item.since_ns && (now_ns - item.since_ns) >= PANEL_POOL_IDLE_TTL_NS {
+                close_idle_panel_conn(move item)
+                continue
+            }
+            break Option<IdlePanelConn>.Some(move item)
+        }
+    }
+    popped
+}
+
+priv fn panel_pool_put(pool: PanelPool, move c: IdlePanelConn, now_ns: u64) needs { std.sys.Net, std.sys.Poll } {
+    let IdlePanelConn { fd, poller, since_ns: _ } = move c
+    let fresh = IdlePanelConn { fd: move fd, poller: poller, since_ns: now_ns }
+    let rejected: Option<IdlePanelConn> = std.sync.Mutex.with(pool.idle) { mut vec =>
+        if vec.len_linear() < PANEL_POOL_MAX_IDLE {
+            vec.push_linear(move fresh)
+            Option<IdlePanelConn>.None
+        } else {
+            Option<IdlePanelConn>.Some(move fresh)
+        }
+    }
+    match move rejected {
+        .Some(drop_c) => close_idle_panel_conn(move drop_c),
+        .None => (),
+    }
+}
+
+priv fn panel_pool_dial(addr: std.sys.SocketAddr, deadline_ns: u64) -> IdlePanelConn needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { PanelError } {
+    let now = std.sys.Clock.now()
+    if now >= deadline_ns {
+        fail PanelError { message: "panel connect timed out", timed_out: true }
+    }
+    let rem_ns = deadline_ns - now
+    let ts = std.os.Timespec {
+        sec: (rem_ns / 1_000_000_000u64).to_i64(),
+        nsec: (rem_ns % 1_000_000_000u64).to_i64(),
+    }
+    let fd = std.sys.Net.connect(addr, .Some(ts)) catch {
+        e => {
+            let is_to = e.kind is std.sys.IoKind.TimedOut
+            fail PanelError { message: "panel connect error: ${e.kind.message()}", timed_out: is_to }
+        }
+    }
+    let nb_ok = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        true
+    } catch {
+        _ => false
+    }
+    if !nb_ok {
+        std.sys.Net.close_quiet(move fd)
+        fail PanelError { message: "panel set_nonblocking failed" }
+    }
+    let poller = std.sys.Poll.open() catch {
+        _ => {
+            std.sys.Net.close_quiet(move fd)
+            fail PanelError { message: "panel poll open failed" }
+        }
+    }
+    let reg_ok = try {
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(std.sys.InterestFlag.Readable))?
+        true
+    } catch {
+        _ => false
+    }
+    if !reg_ok {
+        std.sys.Poll.close(mut poller) ?? ()
+        std.sys.Net.close_quiet(move fd)
+        fail PanelError { message: "panel poll register failed" }
+    }
+    IdlePanelConn { fd: move fd, poller: poller, since_ns: now }
+}
+
+priv fn is_clean_header_bytes(s: str) -> bool {
+    let bs = std.bytes.of_str(s)
+    for i in 0u64..bs.len() {
+        let c = bs[i]
+        if c == '\r' || c == '\n' || c == 0u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_clean_path(s: str) -> bool {
+    let bs = std.bytes.of_str(s)
+    if bs.len() == 0u64 || bs[0u64] != '/' {
+        return false
+    }
+    for i in 0u64..bs.len() {
+        let c = bs[i]
+        if c <= 32u8 || c >= 127u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn panel_send_all(mut c: IdlePanelConn, tx: std.bytes.Bytes, deadline_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { PanelError } {
+    let total = tx.len()
+    let sent: u64 = 0u64
+    let evs: Vec<std.sys.PollEvent> = []
+    while sent < total {
+        let step: Result<u64, std.sys.IoError> = try std.sys.Net.send_from(c.fd, tx, sent)
+        match step {
+            std.Result.Ok(n) => {
+                if n == 0u64 {
+                    fail PanelError { message: "panel send returned 0" }
+                }
+                sent += n
+            },
+            std.Result.Err(e) => {
+                if e.kind is std.sys.IoKind.WouldBlock {
+                    let now = std.sys.Clock.now()
+                    if now >= deadline_ns {
+                        fail PanelError { message: "panel send timed out", timed_out: true }
+                    }
+                    std.sys.Poll.modify_fd(mut c.poller, c.fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(std.sys.InterestFlag.Writable)) catch {
+                        _ => fail PanelError { message: "panel poll modify write failed" }
+                    }
+                    evs.clear()
+                    let ready = std.sys.Poll.wait(mut c.poller, mut evs, .Some(deadline_ns - now)) catch {
+                        _ => fail PanelError { message: "panel poll wait write failed" }
+                    }
+                    std.sys.Poll.modify_fd(mut c.poller, c.fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(std.sys.InterestFlag.Readable)) ?? ()
+                    if ready == 0u64 {
+                        fail PanelError { message: "panel send timed out", timed_out: true }
+                    }
+                } else {
+                    let is_to = e.kind is std.sys.IoKind.TimedOut
+                    fail PanelError { message: "panel send error: ${e.kind.message()}", timed_out: is_to }
+                }
+            },
+        }
+    }
+}
+
+priv fn panel_recv_some(mut c: IdlePanelConn, mut rx: std.bytes.Bytes, max_bytes: u64, deadline_ns: u64, mut evs: Vec<std.sys.PollEvent>) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { PanelError } {
+    loop {
+        let step: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(c.fd, mut rx, max_bytes)
+        match step {
+            std.Result.Ok(n) => return n,
+            std.Result.Err(e) => {
+                if e.kind is std.sys.IoKind.WouldBlock {
+                    let now = std.sys.Clock.now()
+                    if now >= deadline_ns {
+                        fail PanelError { message: "panel read timed out", timed_out: true }
+                    }
+                    evs.clear()
+                    let ready = std.sys.Poll.wait(mut c.poller, mut evs, .Some(deadline_ns - now)) catch {
+                        _ => fail PanelError { message: "panel poll wait read failed" }
+                    }
+                    if ready == 0u64 {
+                        fail PanelError { message: "panel read timed out", timed_out: true }
+                    }
+                } else {
+                    let is_to = e.kind is std.sys.IoKind.TimedOut
+                    fail PanelError { message: "panel read error: ${e.kind.message()}", timed_out: is_to }
+                }
+            },
+        }
+    }
+}
+
+priv fn find_crlf_crlf(bs: [u8], from: u64) -> Option<u64> {
+    if bs.len < 4u64 {
+        return .None
+    }
+    let start = if from > 3u64 { from - 3u64 } else { 0u64 }
+    let lim = bs.len - 3u64
+    let i = start
+    while i < lim {
+        if bs[i] == '\r' && bs[i + 1u64] == '\n' && bs[i + 2u64] == '\r' && bs[i + 3u64] == '\n' {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn find_crlf(bs: [u8], from: u64) -> Option<u64> {
+    if bs.len < from + 2u64 {
+        return .None
+    }
+    let lim = bs.len - 1u64
+    let i = from
+    while i < lim {
+        if bs[i] == '\r' && bs[i + 1u64] == '\n' {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn bytes_eq_ascii_ci(bs: [u8], start: u64, end: u64, lit: str) -> bool {
+    let lb = std.bytes.of_str(lit)
+    if end - start != lb.len() {
+        return false
+    }
+    for i in 0u64..lb.len() {
+        let a = bs[start + i]
+        let b = lb[i]
+        let la = if a >= 'A' && a <= 'Z' { a + 32u8 } else { a }
+        let lb_c = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        if la != lb_c {
+            return false
+        }
+    }
+    true
+}
+
+priv fn bytes_contains_ascii_ci(bs: [u8], start: u64, end: u64, lit: str) -> bool {
+    let lb = std.bytes.of_str(lit)
+    let nlen = lb.len()
+    if nlen == 0u64 || end - start < nlen {
+        return false
+    }
+    let lim = end - nlen + 1u64
+    let i = start
+    while i < lim {
+        let ok = true
+        for j in 0u64..nlen {
+            let a = bs[i + j]
+            let b = lb[j]
+            let la = if a >= 'A' && a <= 'Z' { a + 32u8 } else { a }
+            let lb_c = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+            if la != lb_c {
+                ok = false
+                break
+            }
+        }
+        if ok {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn parse_u64_ascii(bs: [u8], start: u64, end: u64) -> Option<u64> {
+    if start >= end {
+        return .None
+    }
+    let val: u64 = 0u64
+    for i in start..end {
+        let c = bs[i]
+        if c < '0' || c > '9' {
+            return .None
+        }
+        let d = (c - '0').to_u64()
+        if val > 1_844_674_407_370_955_161u64 {
+            return .None
+        }
+        val = val * 10u64 + d
+    }
+    .Some(val)
+}
+
+priv fn parse_hex_u64_ascii(bs: [u8], start: u64, end: u64) -> Option<u64> {
+    let i = start
+    while i < end && (bs[i] == ' ' || bs[i] == '\t') {
+        i += 1u64
+    }
+    let digits: u64 = 0u64
+    let val: u64 = 0u64
+    while i < end {
+        let c = bs[i]
+        if c == ';' || c == ' ' || c == '\t' {
+            break
+        }
+        let d: u64 = if c >= '0' && c <= '9' {
+            (c - '0').to_u64()
+        } else if c >= 'a' && c <= 'f' {
+            (c - 'a' + 10u8).to_u64()
+        } else if c >= 'A' && c <= 'F' {
+            (c - 'A' + 10u8).to_u64()
+        } else {
+            return .None
+        }
+        if digits >= 16u64 {
+            return .None
+        }
+        val = (val << 4u64) | d
+        digits += 1u64
+        i += 1u64
+    }
+    if digits == 0u64 {
+        return .None
+    }
+    .Some(val)
+}
+
+priv struct ParsedRespHead {
+    status: u16,
+    content_type: str,
+    extra_headers: str,
+    routing_header: str,
+    content_len: Option<u64>,
+    is_chunked: bool,
+    close_after: bool,
+    body_start: u64,
+}
+
+priv fn parse_panel_resp_head(
+    bs: [u8],
+    head_end: u64,
+    collect_headers: bool,
+    strip_happ: bool,
+) -> ParsedRespHead fails { PanelError } {
+    let .Some(first_eol) = find_crlf(bs, 0u64) else {
+        fail PanelError { message: "panel response missing status line" }
+    }
+    if first_eol < 12u64 || bs[0u64] != 'H' || bs[1u64] != 'T' || bs[2u64] != 'T' || bs[3u64] != 'P' || bs[4u64] != '/' {
+        fail PanelError { message: "panel response not HTTP" }
+    }
+    let is_http10 = bs[5u64] == '1' && bs[6u64] == '.' && bs[7u64] == '0'
+    let sp = 8u64
+    while sp < first_eol && bs[sp] == ' ' {
+        sp += 1u64
+    }
+    if sp + 3u64 > first_eol {
+        fail PanelError { message: "panel response short status code" }
+    }
+    let .Some(st_u64) = parse_u64_ascii(bs, sp, sp + 3u64) else {
+        fail PanelError { message: "panel response invalid status code" }
+    }
+    let status = st_u64.to_u16()
+
+    let content_type: str = ""
+    let routing_header: str = ""
+    let extra_b = std.bytes.Bytes.with_capacity(if collect_headers { 512u64 } else { 0u64 })
+    let content_len: Option<u64> = .None
+    let is_chunked = false
+    let close_after = is_http10
+
+    let pos = first_eol + 2u64
+    while pos < head_end {
+        let eol = find_crlf(bs, pos) ?? head_end
+        if eol > head_end {
+            eol = head_end
+        }
+        let colon = pos
+        while colon < eol && bs[colon] != ':' {
+            colon += 1u64
+        }
+        if colon > pos && colon < eol {
+            let v0 = colon + 1u64
+            while v0 < eol && (bs[v0] == ' ' || bs[v0] == '\t') {
+                v0 += 1u64
+            }
+            let v1 = eol
+            while v1 > v0 && (bs[v1 - 1u64] == ' ' || bs[v1 - 1u64] == '\t') {
+                v1 -= 1u64
+            }
+
+            if bytes_eq_ascii_ci(bs, pos, colon, "content-length") {
+                if parse_u64_ascii(bs, v0, v1) is .Some(cl) {
+                    content_len = .Some(cl)
+                }
+            } else if bytes_eq_ascii_ci(bs, pos, colon, "transfer-encoding") {
+                if bytes_contains_ascii_ci(bs, v0, v1, "chunked") {
+                    is_chunked = true
+                }
+            } else if bytes_eq_ascii_ci(bs, pos, colon, "connection") {
+                if bytes_contains_ascii_ci(bs, v0, v1, "close") {
+                    close_after = true
+                } else if bytes_contains_ascii_ci(bs, v0, v1, "keep-alive") {
+                    close_after = false
+                }
+            } else if bytes_eq_ascii_ci(bs, pos, colon, "content-encoding") || bytes_eq_ascii_ci(bs, pos, colon, "keep-alive") {
+            } else if collect_headers && v1 > v0 {
+                let name = std.text.from_utf8_slice(bs[pos..colon]) catch { std.Malformed { .. } => "" }
+                let val = std.text.from_utf8_slice(bs[v0..v1]) catch { std.Malformed { .. } => "" }
+                if !name.is_empty() && !val.is_empty() {
+                    if bytes_eq_ascii_ci(bs, pos, colon, "routing") {
+                        routing_header = val.clone()
+                    }
+                    if !(strip_happ && netutil.is_happ_only_header(name, val)) {
+                        if bytes_eq_ascii_ci(bs, pos, colon, "content-type") {
+                            content_type = val
+                        } else if http.is_valid_header(name, val) {
+                            extra_b.push_str(name)
+                            extra_b.push_str(": ")
+                            extra_b.push_str(val)
+                            extra_b.push_str("\r\n")
+                        }
+                    }
+                }
+            }
+        }
+        pos = eol + 2u64
+    }
+
+    let extra_headers = if collect_headers && extra_b.len() > 0u64 {
+        extra_b.to_str() catch { std.Malformed { .. } => "" }
+    } else {
+        ""
+    }
+    ParsedRespHead {
+        status: status,
+        content_type: content_type,
+        extra_headers: extra_headers,
+        routing_header: routing_header,
+        content_len: content_len,
+        is_chunked: is_chunked,
+        close_after: close_after,
+        body_start: head_end + 4u64,
+    }
+}
+
+priv fn copy_slice_to_vec(bs: [u8], start: u64, end: u64) -> Vec<u8> {
+    let n = end - start
+    let b = std.bytes.Bytes.with_capacity(n)
+    if n > 0u64 {
+        b.push_bytes(bs[start..end])
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn read_chunked_body(
+    mut c: IdlePanelConn,
+    mut rx: std.bytes.Bytes,
+    body_start: u64,
+    max_bytes: u64,
+    deadline_ns: u64,
+    mut evs: Vec<std.sys.PollEvent>,
+) -> (Vec<u8>, bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { PanelError } {
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    let cur = body_start
+    loop {
+        let line_end: u64 = 0u64
+        loop {
+            if find_crlf(rx.view_of(), cur) is .Some(e) {
+                line_end = e
+                break
+            }
+            if rx.len() - cur > 4096u64 {
+                fail PanelError { message: "panel chunk header too large" }
+            }
+            let n = panel_recv_some(mut c, mut rx, 16_384u64, deadline_ns, mut evs)?
+            if n == 0u64 {
+                fail PanelError { message: "panel chunked EOF" }
+            }
+        }
+        let .Some(sz) = parse_hex_u64_ascii(rx.view_of(), cur, line_end) else {
+            fail PanelError { message: "panel invalid chunk size" }
+        }
+        cur = line_end + 2u64
+        if sz == 0u64 {
+            loop {
+                if rx.len() >= cur + 2u64 && rx.view_of()[cur] == '\r' && rx.view_of()[cur + 1u64] == '\n' {
+                    cur += 2u64
+                    break
+                }
+                if find_crlf_crlf(rx.view_of(), cur) is .Some(tend) {
+                    cur = tend + 4u64
+                    break
+                }
+                let n = panel_recv_some(mut c, mut rx, 4096u64, deadline_ns, mut evs)?
+                if n == 0u64 {
+                    return (std.bytes.Bytes.into_vec(move out), false)
+                }
+            }
+            return (std.bytes.Bytes.into_vec(move out), rx.len() == cur)
+        }
+        if out.len() + sz > max_bytes {
+            fail PanelError { message: "panel chunked body exceeds max_bytes" }
+        }
+        let need_end = cur + sz + 2u64
+        while rx.len() < need_end {
+            let want = need_end - rx.len()
+            let ask = if want > 65_536u64 { 65_536u64 } else if want < 4096u64 { 4096u64 } else { want }
+            let n = panel_recv_some(mut c, mut rx, ask, deadline_ns, mut evs)?
+            if n == 0u64 {
+                fail PanelError { message: "panel chunked body truncated" }
+            }
+        }
+        let rv = rx.view_of()
+        if rv[cur + sz] != '\r' || rv[cur + sz + 1u64] != '\n' {
+            fail PanelError { message: "panel chunk missing CRLF" }
+        }
+        out.push_bytes(rv[cur..cur + sz])
+        cur = need_end
+    }
+}
+
+priv fn panel_pool_roundtrip(
+    pool: PanelPool,
+    tx: std.bytes.Bytes,
+    is_head: bool,
+    collect_headers: bool,
+    strip_happ: bool,
+    max_bytes: u64,
+    now_ns: u64,
+) -> ForwardSubResp needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { PanelError } {
+    let deadline_ns = now_ns + config.PANEL_TIMEOUT_MS * 1_000_000u64
+    let evs: Vec<std.sys.PollEvent> = []
+
+    for attempt in 0u64..2u64 {
+        let popped = if attempt == 0u64 { panel_pool_pop(pool, now_ns) } else { Option<IdlePanelConn>.None }
+        let reused = popped.is_some()
+        let conn = match move popped {
+            .Some(c) => c,
+            .None => panel_pool_dial(pool.addr, deadline_ns)?,
+        }
+
+        let send_res: Result<(), PanelError> = try {
+            panel_send_all(mut conn, tx, deadline_ns)?
+        }
+        if send_res is .Err(e) {
+            close_idle_panel_conn(move conn)
+            if reused && !e.timed_out {
+                continue
+            }
+            fail e
+        }
+
+        let rx = std.bytes.Bytes.with_capacity(4096u64)
+        let head_end: u64 = 0u64
+        let head_ok = false
+        let head_err: Option<PanelError> = .None
+        let scanned: u64 = 0u64
+        loop {
+            let n_res: Result<u64, PanelError> = try {
+                panel_recv_some(mut conn, mut rx, 16_384u64, deadline_ns, mut evs)?
+            }
+            match n_res {
+                .Err(e) => {
+                    head_err = .Some(e)
+                    break
+                },
+                .Ok(n) => {
+                    if n == 0u64 {
+                        head_err = .Some(PanelError { message: "panel closed before response head" })
+                        break
+                    }
+                    if find_crlf_crlf(rx.view_of(), scanned) is .Some(he) {
+                        head_end = he
+                        head_ok = true
+                        break
+                    }
+                    scanned = rx.len()
+                    if rx.len() > PANEL_MAX_RESP_HEAD {
+                        head_err = .Some(PanelError { message: "panel response headers too large" })
+                        break
+                    }
+                },
+            }
+        }
+        if !head_ok {
+            close_idle_panel_conn(move conn)
+            let err = head_err ?? PanelError { message: "panel response head error" }
+            if reused && rx.len() == 0u64 && !err.timed_out {
+                continue
+            }
+            fail err
+        }
+
+        let parsed = parse_panel_resp_head(rx.view_of(), head_end, collect_headers, strip_happ) catch {
+            e => {
+                close_idle_panel_conn(move conn)
+                fail e
+            }
+        }
+
+        let bodyless = is_head
+            || parsed.status == 204u16
+            || parsed.status == 304u16
+            || (parsed.status >= 100u16 && parsed.status < 200u16)
+
+        let body: Vec<u8> = []
+        let can_reuse = !parsed.close_after
+
+        if bodyless {
+            if rx.len() != parsed.body_start {
+                can_reuse = false
+            }
+        } else if parsed.is_chunked {
+            let chunk_res: Result<(Vec<u8>, bool), PanelError> = try {
+                read_chunked_body(mut conn, mut rx, parsed.body_start, max_bytes, deadline_ns, mut evs)?
+            }
+            match move chunk_res {
+                .Ok((b, exact)) => {
+                    body = b
+                    if !exact { can_reuse = false }
+                },
+                .Err(e) => {
+                    close_idle_panel_conn(move conn)
+                    fail e
+                },
+            }
+        } else if parsed.content_len is .Some(cl) {
+            if cl > max_bytes {
+                close_idle_panel_conn(move conn)
+                fail PanelError { message: "panel response body too large ($cl)" }
+            }
+            let target = parsed.body_start + cl
+            if rx.cap() < target {
+                rx.reserve(target - rx.len())
+            }
+            while rx.len() < target {
+                let want = target - rx.len()
+                let ask = if want > 65_536u64 { 65_536u64 } else { want }
+                let n_res: Result<u64, PanelError> = try {
+                    panel_recv_some(mut conn, mut rx, ask, deadline_ns, mut evs)?
+                }
+                match n_res {
+                    .Err(e) => {
+                        close_idle_panel_conn(move conn)
+                        fail e
+                    },
+                    .Ok(n) => {
+                        if n == 0u64 {
+                            close_idle_panel_conn(move conn)
+                            fail PanelError { message: "panel truncated body" }
+                        }
+                    },
+                }
+            }
+            if rx.len() != target {
+                can_reuse = false
+            }
+            if cl > 0u64 {
+                rx.copy_within(0u64, parsed.body_start, cl)
+            }
+            rx.truncate(cl)
+            body = std.bytes.Bytes.into_vec(move rx)
+        } else {
+            can_reuse = false
+            loop {
+                if rx.len() - parsed.body_start > max_bytes {
+                    close_idle_panel_conn(move conn)
+                    fail PanelError { message: "panel close-delimited body too large" }
+                }
+                let n_res: Result<u64, PanelError> = try {
+                    panel_recv_some(mut conn, mut rx, 16_384u64, deadline_ns, mut evs)?
+                }
+                match n_res {
+                    .Err(e) => {
+                        close_idle_panel_conn(move conn)
+                        fail e
+                    },
+                    .Ok(n) => {
+                        if n == 0u64 {
+                            break
+                        }
+                    },
+                }
+            }
+            let blen = rx.len() - parsed.body_start
+            if blen > 0u64 {
+                rx.copy_within(0u64, parsed.body_start, blen)
+            }
+            rx.truncate(blen)
+            body = std.bytes.Bytes.into_vec(move rx)
+        }
+
+        if can_reuse {
+            panel_pool_put(pool, move conn, std.sys.Clock.now())
+        } else {
+            close_idle_panel_conn(move conn)
+        }
+
+        return ForwardSubResp {
+            status: parsed.status,
+            content_type: parsed.content_type,
+            extra_headers: parsed.extra_headers,
+            routing_header: parsed.routing_header,
+            body: body,
+        }
+    }
+
+    fail PanelError { message: "panel request retry exhausted" }
+}
+
+pub fn PanelPool.forward_subscription(
+    pool: PanelPool,
+    req: ForwardSubReq,
+    now_ns: u64,
+) -> Option<ForwardSubResp> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { PanelError } {
+    if !pool.enabled {
+        return .None
+    }
+    let full_path = if pool.base_path.is_empty() {
+        req.path
+    } else {
+        "${pool.base_path}${req.path}"
+    }
+    if !is_clean_path(full_path) {
+        return .None
+    }
+    let is_head = req.method is http.Method.Head
+    let method_str = if is_head {
+        "HEAD "
+    } else if req.method is http.Method.Get {
+        "GET "
+    } else {
+        return .None
+    }
+
+    let tx = std.bytes.Bytes.with_capacity(512u64)
+    tx.push_str(method_str)
+    tx.push_str(full_path)
+    tx.push_str(" HTTP/1.1\r\nHost: ")
+    tx.push_str(pool.host_header)
+    tx.push_str("\r\nConnection: keep-alive\r\n")
+    if !req.user_agent.is_empty() && is_clean_header_bytes(req.user_agent) {
+        tx.push_str("User-Agent: ")
+        tx.push_str(req.user_agent)
+        tx.push_str("\r\n")
+    }
+    if !req.accept.is_empty() && is_clean_header_bytes(req.accept) {
+        tx.push_str("Accept: ")
+        tx.push_str(req.accept)
+        tx.push_str("\r\n")
+    }
+    if !req.client_ip.is_empty() && is_clean_header_bytes(req.client_ip) {
+        tx.push_str("x-remnawave-real-ip: ")
+        tx.push_str(req.client_ip)
+        tx.push_str("\r\nX-Forwarded-For: ")
+        tx.push_str(req.client_ip)
+        tx.push_str("\r\n")
+    }
+    tx.push_str("X-Forwarded-Proto: https\r\n")
+    for pair in req.hwid_headers {
+        if !pair.0.is_empty() && !pair.1.is_empty() && is_clean_header_bytes(pair.0) && is_clean_header_bytes(pair.1) {
+            tx.push_str(pair.0)
+            tx.push_str(": ")
+            tx.push_str(pair.1)
+            tx.push_str("\r\n")
+        }
+    }
+    tx.push_str("\r\n")
+
+    let resp = panel_pool_roundtrip(pool, tx, is_head, true, req.strip_happ, config.MAX_UPSTREAM_BODY, now_ns)?
+    .Some(resp)
+}
+
+pub fn PanelPool.auth_get(
+    pool: PanelPool,
+    token: str,
+    path: str,
+    max_bytes: u64,
+    now_ns: u64,
+) -> Option<(u16, Vec<u8>)> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { PanelError } {
+    if !pool.enabled {
+        return .None
+    }
+    let full_path = if pool.base_path.is_empty() {
+        path
+    } else {
+        "${pool.base_path}${path}"
+    }
+    if !is_clean_path(full_path) {
+        return .None
+    }
+    let tx = std.bytes.Bytes.with_capacity(256u64)
+    tx.push_str("GET ")
+    tx.push_str(full_path)
+    tx.push_str(" HTTP/1.1\r\nHost: ")
+    tx.push_str(pool.host_header)
+    tx.push_str("\r\nConnection: keep-alive\r\n")
+    if !token.is_empty() {
+        if !is_clean_header_bytes(token) {
+            fail PanelError { message: "invalid REMNAWAVE_TOKEN header" }
+        }
+        tx.push_str("Authorization: Bearer ")
+        tx.push_str(token)
+        tx.push_str("\r\n")
+    }
+    tx.push_str("\r\n")
+
+    let resp = panel_pool_roundtrip(pool, tx, false, false, false, max_bytes, now_ns)?
+    .Some((resp.status, resp.body))
+}

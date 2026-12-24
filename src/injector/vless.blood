@@ -1,0 +1,467 @@
+namespace injector;
+
+pub struct VlessNode {
+    pub tag: str,
+    pub uuid: str,
+    pub address: str,
+    pub port: u16,
+    pub flow: str,
+    pub encryption: str,
+    pub network: str,
+    pub security: str,
+    pub sni: str,
+    pub fingerprint: str,
+    pub public_key: str,
+    pub short_id: str,
+    pub spider_x: str,
+    pub alpn: Vec<str>,
+    pub allow_insecure: bool,
+    pub ws_path: str,
+    pub ws_host: str,
+    pub grpc_service: str,
+    pub grpc_multi: bool,
+    pub header_type: str,
+}
+
+pub fn parse_vless_uri(line: str, tag: str) -> Option<VlessNode> {
+    let s = line.trim()
+    if !s.starts_with("vless://") {
+        return .None
+    }
+    let raw = std.bytes.of_str(s)
+    let rest_bytes = raw.view_of()[8u64..raw.len()]
+    let rest = std.text.from_utf8_slice(rest_bytes) catch { std.Malformed { .. } => return .None }
+    parse_vless_after_scheme(rest, tag)
+}
+
+priv fn split_once_ascii(s: str, sep: u8) -> (str, Option<str>) {
+    let raw = std.bytes.of_str(s)
+    for i in 0u64..raw.len() {
+        if raw[i] == sep {
+            let left = std.text.from_utf8_slice(raw.view_of()[0u64..i]) catch { std.Malformed { .. } => return (s.clone(), .None) }
+            let right = std.text.from_utf8_slice(raw.view_of()[i + 1u64..raw.len()]) catch { std.Malformed { .. } => return (left, .None) }
+            return (left, .Some(right))
+        }
+    }
+    (s.clone(), .None)
+}
+
+priv fn parse_vless_after_scheme(rest: str, tag: str) -> Option<VlessNode> {
+    let (without_frag, _) = split_once_ascii(rest, '#')
+    let (authority, query_opt) = split_once_ascii(without_frag, '?')
+    let (uuid_raw, hostport_opt) = split_once_ascii(authority, '@')
+    let .Some(hostport_raw) = hostport_opt else { return .None }
+
+    let (hostport, _) = split_once_ascii(hostport_raw, '/')
+    let uuid = netutil.percent_decode(uuid_raw.trim())
+    if uuid.is_empty() || uuid.len() > 128u64 {
+        return .None
+    }
+
+    let (address, port) = netutil.parse_host_port(hostport)?
+    if address.is_empty() || address == "0.0.0.0" || address == "::" || port == 0u16 {
+        return .None
+    }
+
+    let flow: str = ""
+    let encryption: str = "none"
+    let network: str = "tcp"
+    let security: str = "none"
+    let sni: str = ""
+    let fingerprint: str = ""
+    let public_key: str = ""
+    let short_id: str = ""
+    let spider_x: str = ""
+    let alpn: Vec<str> = []
+    let allow_insecure = false
+    let ws_path: str = ""
+    let ws_host: str = ""
+    let grpc_service: str = ""
+    let grpc_multi = false
+    let header_type: str = ""
+
+    if query_opt is .Some(qstr) {
+        for pair in qstr.split("&") {
+            if pair.is_empty() {
+                continue
+            }
+            let (k_raw, v_opt) = split_once_ascii(pair, '=')
+            let k = netutil.ascii_lower(netutil.query_decode(k_raw))
+            let v = if v_opt is .Some(vr) { netutil.query_decode(vr) } else { "" }
+            if k == "flow" {
+                flow = v
+            } else if k == "encryption" {
+                if !v.is_empty() {
+                    encryption = v
+                }
+            } else if k == "type" {
+                let low = netutil.ascii_lower(v)
+                if !low.is_empty() {
+                    network = low
+                }
+            } else if k == "security" {
+                let low = netutil.ascii_lower(v)
+                if !low.is_empty() {
+                    security = low
+                }
+            } else if k == "sni" {
+                sni = v
+            } else if k == "fp" {
+                fingerprint = v
+            } else if k == "pbk" {
+                public_key = v
+            } else if k == "sid" {
+                short_id = v
+            } else if k == "spx" {
+                spider_x = v
+            } else if k == "alpn" {
+                for a in v.split(",") {
+                    let at = a.trim()
+                    if !at.is_empty() {
+                        alpn.push(at)
+                    }
+                }
+            } else if k == "allowinsecure" || k == "insecure" {
+                allow_insecure = v == "1" || netutil.ascii_lower(v) == "true"
+            } else if k == "path" {
+                ws_path = v
+            } else if k == "host" {
+                ws_host = v
+            } else if k == "servicename" {
+                grpc_service = v
+            } else if k == "mode" {
+                if netutil.ascii_lower(v) == "multi" {
+                    grpc_multi = true
+                }
+            } else if k == "headertype" {
+                header_type = v
+            }
+        }
+    }
+
+    if network == "raw" {
+        network = "tcp"
+    }
+
+    .Some(VlessNode {
+        tag: tag.clone(),
+        uuid: uuid,
+        address: address,
+        port: port,
+        flow: flow,
+        encryption: encryption,
+        network: network,
+        security: security,
+        sni: sni,
+        fingerprint: fingerprint,
+        public_key: public_key,
+        short_id: short_id,
+        spider_x: spider_x,
+        alpn: alpn,
+        allow_insecure: allow_insecure,
+        ws_path: ws_path,
+        ws_host: ws_host,
+        grpc_service: grpc_service,
+        grpc_multi: grpc_multi,
+        header_type: header_type,
+    })
+}
+
+
+pub fn node_matches_filters(node: VlessNode, excluded_transports: [str], allowed_subnets: [netutil.Cidr]) -> bool {
+    for ex in excluded_transports {
+        if netutil.ascii_eq_ignore_case(node.network, ex) {
+            return false
+        }
+    }
+    if allowed_subnets.len > 0u64 {
+        if netutil.parse_ip(node.address) is .Some(ip) {
+            if !netutil.cidrs_match(allowed_subnets, ip) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+pub fn vless_to_xray_json(node: VlessNode) -> codec.JsonVal {
+    let settings_fields: Vec<codec.JsonField> = [
+        codec.JsonField { key: "address", value: codec.JsonVal.Str(node.address.clone()) },
+        codec.JsonField { key: "port", value: codec.json_int(node.port.to_u64()) },
+        codec.JsonField { key: "id", value: codec.JsonVal.Str(node.uuid.clone()) },
+        codec.JsonField { key: "encryption", value: codec.JsonVal.Str(node.encryption.clone()) },
+    ]
+    if !node.flow.is_empty() {
+        settings_fields.push(codec.JsonField { key: "flow", value: codec.JsonVal.Str(node.flow.clone()) })
+    }
+
+    let stream_fields: Vec<codec.JsonField> = [
+        codec.JsonField { key: "network", value: codec.JsonVal.Str(node.network.clone()) },
+    ]
+    if !node.security.is_empty() && node.security != "none" {
+        stream_fields.push(codec.JsonField { key: "security", value: codec.JsonVal.Str(node.security.clone()) })
+    }
+
+    if node.security == "reality" {
+        let rf: Vec<codec.JsonField> = []
+        if !node.sni.is_empty() {
+            rf.push(codec.JsonField { key: "serverName", value: codec.JsonVal.Str(node.sni.clone()) })
+        }
+        let fp = if node.fingerprint.is_empty() { "chrome" } else { node.fingerprint.clone() }
+        rf.push(codec.JsonField { key: "fingerprint", value: codec.JsonVal.Str(fp) })
+        if !node.public_key.is_empty() {
+            rf.push(codec.JsonField { key: "password", value: codec.JsonVal.Str(node.public_key.clone()) })
+        }
+        if !node.short_id.is_empty() {
+            rf.push(codec.JsonField { key: "shortId", value: codec.JsonVal.Str(node.short_id.clone()) })
+        }
+        if !node.spider_x.is_empty() {
+            rf.push(codec.JsonField { key: "spiderX", value: codec.JsonVal.Str(node.spider_x.clone()) })
+        }
+        stream_fields.push(codec.JsonField { key: "realitySettings", value: codec.JsonVal.Obj(rf) })
+    } else if node.security == "tls" {
+        let tf: Vec<codec.JsonField> = []
+        if !node.sni.is_empty() {
+            tf.push(codec.JsonField { key: "serverName", value: codec.JsonVal.Str(node.sni.clone()) })
+        }
+        if !node.fingerprint.is_empty() {
+            tf.push(codec.JsonField { key: "fingerprint", value: codec.JsonVal.Str(node.fingerprint.clone()) })
+        }
+        if node.allow_insecure {
+            tf.push(codec.JsonField { key: "allowInsecure", value: codec.JsonVal.Bool(true) })
+        }
+        if node.alpn.len() > 0u64 {
+            let av: Vec<codec.JsonVal> = []
+            for a in node.alpn {
+                av.push(codec.JsonVal.Str(a.clone()))
+            }
+            tf.push(codec.JsonField { key: "alpn", value: codec.JsonVal.Arr(av) })
+        }
+        stream_fields.push(codec.JsonField { key: "tlsSettings", value: codec.JsonVal.Obj(tf) })
+    }
+
+    if node.network == "ws" {
+        let wf: Vec<codec.JsonField> = []
+        if !node.ws_path.is_empty() {
+            wf.push(codec.JsonField { key: "path", value: codec.JsonVal.Str(node.ws_path.clone()) })
+        }
+        if !node.ws_host.is_empty() {
+            wf.push(codec.JsonField { key: "host", value: codec.JsonVal.Str(node.ws_host.clone()) })
+        }
+        stream_fields.push(codec.JsonField { key: "wsSettings", value: codec.JsonVal.Obj(wf) })
+    } else if node.network == "grpc" {
+        let gf: Vec<codec.JsonField> = []
+        if !node.grpc_service.is_empty() {
+            gf.push(codec.JsonField { key: "serviceName", value: codec.JsonVal.Str(node.grpc_service.clone()) })
+        }
+        if node.grpc_multi {
+            gf.push(codec.JsonField { key: "multiMode", value: codec.JsonVal.Bool(true) })
+        }
+        stream_fields.push(codec.JsonField { key: "grpcSettings", value: codec.JsonVal.Obj(gf) })
+    }
+
+    let ob_fields: Vec<codec.JsonField> = [
+        codec.JsonField { key: "tag", value: codec.JsonVal.Str(node.tag.clone()) },
+        codec.JsonField { key: "protocol", value: codec.JsonVal.Str("vless") },
+        codec.JsonField { key: "settings", value: codec.JsonVal.Obj(settings_fields) },
+    ]
+
+    if node.security == "reality" || node.security == "tls" {
+        let sockopt: Vec<codec.JsonField> = [
+            codec.JsonField { key: "tcpMptcp", value: codec.JsonVal.Bool(true) },
+            codec.JsonField { key: "tcpNoDelay", value: codec.JsonVal.Bool(true) },
+            codec.JsonField { key: "tcpFastOpen", value: codec.JsonVal.Bool(true) },
+            codec.JsonField { key: "tcpcongestion", value: codec.JsonVal.Str("bbr") },
+        ]
+        stream_fields.push(codec.JsonField { key: "sockopt", value: codec.JsonVal.Obj(sockopt) })
+    }
+    ob_fields.push(codec.JsonField { key: "streamSettings", value: codec.JsonVal.Obj(stream_fields) })
+
+    codec.JsonVal.Obj(ob_fields)
+}
+
+pub fn vless_to_singbox_json(node: VlessNode) -> Option<codec.JsonVal> {
+    if node.network != "tcp" && node.network != "ws" && node.network != "grpc" {
+        return .None
+    }
+    let fields: Vec<codec.JsonField> = [
+        codec.JsonField { key: "tag", value: codec.JsonVal.Str(node.tag.clone()) },
+        codec.JsonField { key: "type", value: codec.JsonVal.Str("vless") },
+        codec.JsonField { key: "server", value: codec.JsonVal.Str(node.address.clone()) },
+        codec.JsonField { key: "server_port", value: codec.json_int(node.port.to_u64()) },
+        codec.JsonField { key: "uuid", value: codec.JsonVal.Str(node.uuid.clone()) },
+    ]
+    if !node.flow.is_empty() {
+        fields.push(codec.JsonField { key: "flow", value: codec.JsonVal.Str(node.flow.clone()) })
+    }
+
+    if node.network == "ws" {
+        let tf: Vec<codec.JsonField> = [codec.JsonField { key: "type", value: codec.JsonVal.Str("ws") }]
+        if !node.ws_path.is_empty() {
+            tf.push(codec.JsonField { key: "path", value: codec.JsonVal.Str(node.ws_path.clone()) })
+        }
+        if !node.ws_host.is_empty() {
+            tf.push(codec.JsonField { key: "headers", value: codec.JsonVal.Obj([codec.JsonField { key: "Host", value: codec.JsonVal.Str(node.ws_host.clone()) }]) })
+        }
+        fields.push(codec.JsonField { key: "transport", value: codec.JsonVal.Obj(tf) })
+    } else if node.network == "grpc" {
+        let tf: Vec<codec.JsonField> = [codec.JsonField { key: "type", value: codec.JsonVal.Str("grpc") }]
+        if !node.grpc_service.is_empty() {
+            tf.push(codec.JsonField { key: "service_name", value: codec.JsonVal.Str(node.grpc_service.clone()) })
+        }
+        fields.push(codec.JsonField { key: "transport", value: codec.JsonVal.Obj(tf) })
+    }
+
+    if node.security == "tls" || node.security == "reality" {
+        let tls_f: Vec<codec.JsonField> = [codec.JsonField { key: "enabled", value: codec.JsonVal.Bool(true) }]
+        if !node.sni.is_empty() {
+            tls_f.push(codec.JsonField { key: "server_name", value: codec.JsonVal.Str(node.sni.clone()) })
+        }
+        if node.security == "tls" {
+            if !node.fingerprint.is_empty() {
+                tls_f.push(codec.JsonField {
+                    key: "utls",
+                    value: codec.JsonVal.Obj([
+                        codec.JsonField { key: "enabled", value: codec.JsonVal.Bool(true) },
+                        codec.JsonField { key: "fingerprint", value: codec.JsonVal.Str(node.fingerprint.clone()) },
+                    ]),
+                })
+            }
+            if node.allow_insecure {
+                tls_f.push(codec.JsonField { key: "insecure", value: codec.JsonVal.Bool(true) })
+            }
+            if node.alpn.len() > 0u64 {
+                let av: Vec<codec.JsonVal> = []
+                for a in node.alpn {
+                    av.push(codec.JsonVal.Str(a.clone()))
+                }
+                tls_f.push(codec.JsonField { key: "alpn", value: codec.JsonVal.Arr(av) })
+            }
+        } else {
+            let fp = if node.fingerprint.is_empty() { "chrome" } else { node.fingerprint.clone() }
+            tls_f.push(codec.JsonField {
+                key: "utls",
+                value: codec.JsonVal.Obj([
+                    codec.JsonField { key: "enabled", value: codec.JsonVal.Bool(true) },
+                    codec.JsonField { key: "fingerprint", value: codec.JsonVal.Str(fp) },
+                ]),
+            })
+            let rf: Vec<codec.JsonField> = [codec.JsonField { key: "enabled", value: codec.JsonVal.Bool(true) }]
+            if !node.public_key.is_empty() {
+                rf.push(codec.JsonField { key: "public_key", value: codec.JsonVal.Str(node.public_key.clone()) })
+            }
+            if !node.short_id.is_empty() {
+                rf.push(codec.JsonField { key: "short_id", value: codec.JsonVal.Str(node.short_id.clone()) })
+            }
+            tls_f.push(codec.JsonField { key: "reality", value: codec.JsonVal.Obj(rf) })
+        }
+        fields.push(codec.JsonField { key: "tls", value: codec.JsonVal.Obj(tls_f) })
+    }
+
+    .Some(codec.JsonVal.Obj(fields))
+}
+
+pub fn vless_to_mihomo_json(node: VlessNode) -> Option<codec.JsonVal> {
+    if node.network != "tcp" && node.network != "ws" && node.network != "grpc" {
+        return .None
+    }
+    let fields: Vec<codec.JsonField> = [
+        codec.JsonField { key: "name", value: codec.JsonVal.Str(node.tag.clone()) },
+        codec.JsonField { key: "type", value: codec.JsonVal.Str("vless") },
+        codec.JsonField { key: "server", value: codec.JsonVal.Str(node.address.clone()) },
+        codec.JsonField { key: "port", value: codec.json_int(node.port.to_u64()) },
+        codec.JsonField { key: "uuid", value: codec.JsonVal.Str(node.uuid.clone()) },
+        codec.JsonField { key: "udp", value: codec.JsonVal.Bool(true) },
+    ]
+    if !node.flow.is_empty() {
+        fields.push(codec.JsonField { key: "flow", value: codec.JsonVal.Str(node.flow.clone()) })
+    }
+    if node.network == "ws" {
+        fields.push(codec.JsonField { key: "network", value: codec.JsonVal.Str("ws") })
+        let wf: Vec<codec.JsonField> = []
+        if !node.ws_path.is_empty() {
+            wf.push(codec.JsonField { key: "path", value: codec.JsonVal.Str(node.ws_path.clone()) })
+        }
+        if !node.ws_host.is_empty() {
+            wf.push(codec.JsonField { key: "headers", value: codec.JsonVal.Obj([codec.JsonField { key: "Host", value: codec.JsonVal.Str(node.ws_host.clone()) }]) })
+        }
+        if wf.len() > 0u64 {
+            fields.push(codec.JsonField { key: "ws-opts", value: codec.JsonVal.Obj(wf) })
+        }
+    } else if node.network == "grpc" {
+        fields.push(codec.JsonField { key: "network", value: codec.JsonVal.Str("grpc") })
+        if !node.grpc_service.is_empty() {
+            fields.push(codec.JsonField {
+                key: "grpc-opts",
+                value: codec.JsonVal.Obj([codec.JsonField { key: "grpc-service-name", value: codec.JsonVal.Str(node.grpc_service.clone()) }]),
+            })
+        }
+    }
+
+    if node.security == "tls" || node.security == "reality" {
+        fields.push(codec.JsonField { key: "tls", value: codec.JsonVal.Bool(true) })
+        if !node.sni.is_empty() {
+            fields.push(codec.JsonField { key: "servername", value: codec.JsonVal.Str(node.sni.clone()) })
+        }
+        let fp = if node.fingerprint.is_empty() { "chrome" } else { node.fingerprint.clone() }
+        fields.push(codec.JsonField { key: "client-fingerprint", value: codec.JsonVal.Str(fp) })
+        if node.security == "tls" {
+            if node.allow_insecure {
+                fields.push(codec.JsonField { key: "skip-cert-verify", value: codec.JsonVal.Bool(true) })
+            }
+            if node.alpn.len() > 0u64 {
+                let av: Vec<codec.JsonVal> = []
+                for a in node.alpn {
+                    av.push(codec.JsonVal.Str(a.clone()))
+                }
+                fields.push(codec.JsonField { key: "alpn", value: codec.JsonVal.Arr(av) })
+            }
+        } else {
+            let rf: Vec<codec.JsonField> = []
+            if !node.public_key.is_empty() {
+                rf.push(codec.JsonField { key: "public-key", value: codec.JsonVal.Str(node.public_key.clone()) })
+            }
+            if !node.short_id.is_empty() {
+                rf.push(codec.JsonField { key: "short-id", value: codec.JsonVal.Str(node.short_id.clone()) })
+            }
+            fields.push(codec.JsonField { key: "reality-opts", value: codec.JsonVal.Obj(rf) })
+        }
+    }
+
+    .Some(codec.JsonVal.Obj(fields))
+}
+
+pub fn load_allowed_subnets(path: str) -> Vec<netutil.Cidr> needs { std.sys.Fs } {
+    if path.is_empty() {
+        return []
+    }
+    let text = std.sys.Fs.read_text(path) catch { _ => return [] }
+    let out: Vec<netutil.Cidr> = []
+    for line in text.lines() {
+        let t = line.trim()
+        if !t.is_empty() && !t.starts_with("#") {
+            if netutil.parse_cidr(t) is .Some(c) {
+                out.push(c)
+            }
+        }
+    }
+    out
+}
+
+pub fn parse_vless_feed(raw_text: str, excluded_transports: [str], allowed_subnets: [netutil.Cidr], max_outbounds: u64) -> Vec<VlessNode> {
+    let out: Vec<VlessNode> = []
+    let idx: u64 = 1u64
+    for line in raw_text.lines() {
+        if max_outbounds > 0u64 && out.len() >= max_outbounds {
+            break
+        }
+        let tag = "proxy-$idx"
+        if parse_vless_uri(line, tag) is .Some(node) {
+            if node_matches_filters(node, excluded_transports, allowed_subnets) {
+                out.push(move node)
+                idx += 1u64
+            }
+        }
+    }
+    out
+}

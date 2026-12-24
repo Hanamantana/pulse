@@ -1,0 +1,776 @@
+namespace netutil;
+
+@derive(std.Eq, std.Show)
+pub struct ProxyFetchError {
+    pub message: str,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ProxyScheme {
+    Http,
+    Socks5,
+}
+
+pub struct ProxyEndpoint {
+    pub scheme: ProxyScheme,
+    pub host: str,
+    pub port: u16,
+    pub username: str,
+    pub password: str,
+}
+
+pub fn parse_proxy_url(raw: str) -> ProxyEndpoint fails { ProxyFetchError } {
+    let s = raw.trim()
+    let scheme = if s.starts_with("socks5h://") || s.starts_with("socks5://") {
+        ProxyScheme.Socks5
+    } else if s.starts_with("http://") {
+        ProxyScheme.Http
+    } else {
+        fail ProxyFetchError { message: "unsupported proxy scheme (use socks5://, socks5h://, or http://)" }
+    }
+    let sep = s.find("://") catch { NotFound { .. } => fail ProxyFetchError { message: "invalid proxy URL" } }
+    let bs = std.bytes.of_str(s)
+    let after = std.text.from_utf8_slice(bs.view_of()[sep + 3u64..bs.len()]) catch {
+        std.Malformed { .. } => fail ProxyFetchError { message: "invalid UTF-8 in proxy URL" }
+    }
+    let sl_opt: Option<u64> = try { .Some(after.find("/")?) } catch { std.NotFound { .. } => .None }
+    let auth_host = if sl_opt is .Some(sl) {
+        let abs = std.bytes.of_str(after)
+        std.text.from_utf8_slice(abs.view_of()[0u64..sl]) catch { std.Malformed { .. } => after }
+    } else {
+        after
+    }
+
+    let user = ""
+    let pass = ""
+    let hostport = auth_host.clone()
+    let at_opt: Option<u64> = try { .Some(auth_host.find("@")?) } catch { std.NotFound { .. } => .None }
+    if at_opt is .Some(at_idx) {
+        let abs = std.bytes.of_str(auth_host)
+        let userinfo = std.text.from_utf8_slice(abs.view_of()[0u64..at_idx]) catch { std.Malformed { .. } => "" }
+        hostport = std.text.from_utf8_slice(abs.view_of()[at_idx + 1u64..abs.len()]) catch { std.Malformed { .. } => "" }
+        let ci_opt: Option<u64> = try { .Some(userinfo.find(":")?) } catch { std.NotFound { .. } => .None }
+        if ci_opt is .Some(ci) {
+            let ubs = std.bytes.of_str(userinfo)
+            user = percent_decode(std.text.from_utf8_slice(ubs.view_of()[0u64..ci]) catch { std.Malformed { .. } => "" })
+            pass = percent_decode(std.text.from_utf8_slice(ubs.view_of()[ci + 1u64..ubs.len()]) catch { std.Malformed { .. } => "" })
+        } else {
+            user = percent_decode(userinfo)
+        }
+    }
+
+    let .Some((host, port)) = parse_host_port(hostport) else {
+        fail ProxyFetchError { message: "invalid proxy host:port" }
+    }
+    ProxyEndpoint {
+        scheme: scheme,
+        host: host,
+        port: port,
+        username: user,
+        password: pass,
+    }
+}
+
+priv fn resolve_socket_addr(host: str, port: u16) -> std.sys.SocketAddr needs { std.sys.Dns } fails { ProxyFetchError } {
+    let direct_ip: Option<std.sys.IpAddr> = try { .Some(std.sys.IpAddr.parse(host)?) } catch { _ => .None }
+    if direct_ip is .Some(ip) {
+        return match ip {
+            std.sys.IpAddr.V4(v4) => std.sys.SocketAddr.V4 { ip: v4, port: port },
+            std.sys.IpAddr.V6(v6) => std.sys.SocketAddr.V6 { ip: v6, port: port, scope_id: 0u32 },
+        }
+    }
+    let addrs = std.sys.Dns.resolve(host) catch {
+        _ => fail ProxyFetchError { message: "DNS resolve failed for proxy host $host" }
+    }
+    for a in addrs {
+        let parsed: Option<std.sys.IpAddr> = try { .Some(std.sys.IpAddr.parse(a)?) } catch { _ => .None }
+        if parsed is .Some(ip) {
+            return match ip {
+                std.sys.IpAddr.V4(v4) => std.sys.SocketAddr.V4 { ip: v4, port: port },
+                std.sys.IpAddr.V6(v6) => std.sys.SocketAddr.V6 { ip: v6, port: port, scope_id: 0u32 },
+            }
+        }
+    }
+    fail ProxyFetchError { message: "no usable IP for proxy host $host" }
+}
+
+priv fn send_all_nb(fd: std.os.Fd, buf: std.bytes.Bytes, deadline_ns: u64) needs { std.sys.Net, std.sys.Clock } fails { ProxyFetchError } {
+    let off: u64 = 0u64
+    while off < buf.len() {
+        if std.sys.Clock.now() >= deadline_ns {
+            fail ProxyFetchError { message: "proxy write timed out" }
+        }
+        let n_res: Result<u64, std.sys.IoError> = try {
+            std.Result.Ok(std.sys.Net.send_from(fd, buf, off)?)
+        } catch {
+            e => std.Result.Err(e)
+        }
+        match n_res {
+            std.Result.Ok(n) => {
+                if n == 0u64 {
+                    fail ProxyFetchError { message: "proxy write EOF" }
+                }
+                off += n
+            },
+            std.Result.Err(e) => {
+                if e.kind is std.sys.IoKind.WouldBlock {
+                    std.sys.Clock.sleep(std.time.millis(2i64))
+                } else {
+                    fail ProxyFetchError { message: "proxy write error" }
+                }
+            },
+        }
+    }
+}
+
+priv fn recv_exact(fd: std.os.Fd, mut buf: std.bytes.Bytes, want: u64, deadline_ns: u64) needs { std.sys.Net, std.sys.Clock } fails { ProxyFetchError } {
+    while buf.len() < want {
+        if std.sys.Clock.now() >= deadline_ns {
+            fail ProxyFetchError { message: "proxy read timed out" }
+        }
+        let need = want - buf.len()
+        let n_res: Result<u64, std.sys.IoError> = try {
+            std.Result.Ok(std.sys.Net.recv_upto(fd, mut buf, need)?)
+        } catch {
+            e => std.Result.Err(e)
+        }
+        match n_res {
+            std.Result.Ok(n) => {
+                if n == 0u64 {
+                    fail ProxyFetchError { message: "proxy EOF" }
+                }
+            },
+            std.Result.Err(e) => {
+                if e.kind is std.sys.IoKind.WouldBlock {
+                    std.sys.Clock.sleep(std.time.millis(2i64))
+                } else {
+                    fail ProxyFetchError { message: "proxy read error" }
+                }
+            },
+        }
+    }
+}
+
+priv const SOCKS5_CMD_CONNECT: u8 = 1u8
+priv const SOCKS5_ATYP_IPV4: u8 = 1u8
+priv const SOCKS5_ATYP_DOMAIN: u8 = 3u8
+priv const SOCKS5_ATYP_IPV6: u8 = 4u8
+priv const SOCKS5_IPV4_PORT_BYTES: u64 = 6u64
+priv const SOCKS5_IPV6_PORT_BYTES: u64 = 18u64
+
+priv fn socks5_handshake(fd: std.os.Fd, proxy: ProxyEndpoint, target_host: str, target_port: u16, deadline_ns: u64) needs { std.sys.Net, std.sys.Clock } fails { ProxyFetchError } {
+    let has_auth = !proxy.username.is_empty() || !proxy.password.is_empty()
+    let greet = std.bytes.Bytes.with_capacity(4u64)
+    greet.push_byte(5u8)
+    if has_auth {
+        greet.push_byte(2u8)
+        greet.push_byte(0u8)
+        greet.push_byte(2u8)
+    } else {
+        greet.push_byte(1u8)
+        greet.push_byte(0u8)
+    }
+    send_all_nb(fd, greet, deadline_ns)?
+
+    let rep = std.bytes.Bytes.with_capacity(2u64)
+    recv_exact(fd, mut rep, 2u64, deadline_ns)?
+    let rep_v = rep.view_of()
+    if rep_v[0u64] != 5u8 {
+        fail ProxyFetchError { message: "invalid socks5 version" }
+    }
+    let method = rep_v[1u64]
+    if method == 2u8 {
+        if !has_auth || proxy.username.len() > 255u64 || proxy.password.len() > 255u64 {
+            fail ProxyFetchError { message: "socks5 auth credentials invalid" }
+        }
+        let auth = std.bytes.Bytes.with_capacity(3u64 + proxy.username.len() + proxy.password.len())
+        auth.push_byte(1u8)
+        auth.push_byte(proxy.username.len().to_u8())
+        auth.push_str(proxy.username)
+        auth.push_byte(proxy.password.len().to_u8())
+        auth.push_str(proxy.password)
+        send_all_nb(fd, auth, deadline_ns)?
+        let arep = std.bytes.Bytes.with_capacity(2u64)
+        recv_exact(fd, mut arep, 2u64, deadline_ns)?
+        if arep.view_of()[1u64] != 0u8 {
+            fail ProxyFetchError { message: "socks5 auth rejected" }
+        }
+    } else if method != 0u8 {
+        fail ProxyFetchError { message: "socks5 auth method rejected" }
+    }
+
+    if target_host.len() == 0u64 || target_host.len() > 255u64 {
+        fail ProxyFetchError { message: "socks5 target host too long" }
+    }
+    let req = std.bytes.Bytes.with_capacity(7u64 + target_host.len())
+    req.push_byte(5u8)
+    req.push_byte(SOCKS5_CMD_CONNECT)
+    req.push_byte(0u8)
+    req.push_byte(SOCKS5_ATYP_DOMAIN)
+    req.push_byte(target_host.len().to_u8())
+    req.push_str(target_host)
+    req.push_byte((target_port >> 8u16).to_u8())
+    req.push_byte((target_port & 0xffu16).to_u8())
+    send_all_nb(fd, req, deadline_ns)?
+
+    let hdr = std.bytes.Bytes.with_capacity(4u64)
+    recv_exact(fd, mut hdr, 4u64, deadline_ns)?
+    let hdr_v = hdr.view_of()
+    if hdr_v[0u64] != 5u8 || hdr_v[1u64] != 0u8 {
+        fail ProxyFetchError { message: "socks5 connect failed (rep=${hdr_v[1u64]})" }
+    }
+    let atyp = hdr_v[3u64]
+    let drain_len: u64 = if atyp == SOCKS5_ATYP_IPV4 {
+        SOCKS5_IPV4_PORT_BYTES
+    } else if atyp == SOCKS5_ATYP_IPV6 {
+        SOCKS5_IPV6_PORT_BYTES
+    } else if atyp == SOCKS5_ATYP_DOMAIN {
+        let lb = std.bytes.Bytes.with_capacity(1u64)
+        recv_exact(fd, mut lb, 1u64, deadline_ns)?
+        lb.view_of()[0u64].to_u64() + 2u64
+    } else {
+        fail ProxyFetchError { message: "socks5 unknown ATYP" }
+    }
+    let rest = std.bytes.Bytes.with_capacity(drain_len)
+    recv_exact(fd, mut rest, drain_len, deadline_ns)?
+}
+
+priv fn http_connect_handshake(fd: std.os.Fd, proxy: ProxyEndpoint, target_host: str, target_port: u16, deadline_ns: u64) needs { std.sys.Net, std.sys.Clock } fails { ProxyFetchError } {
+    let req = std.bytes.Bytes.with_capacity(256u64)
+    req.push_str("CONNECT ")
+    req.push_str(target_host)
+    req.push_byte(':')
+    req.push_u64(target_port.to_u64())
+    req.push_str(" HTTP/1.1\r\nHost: ")
+    req.push_str(target_host)
+    req.push_byte(':')
+    req.push_u64(target_port.to_u64())
+    req.push_str("\r\n")
+    if !proxy.username.is_empty() || !proxy.password.is_empty() {
+        let cred = "${proxy.username}:${proxy.password}"
+        let enc = std.enc.base64_str(std.bytes.of_str(cred).view_of(), std.enc.Base64.Standard)
+        req.push_str("Proxy-Authorization: Basic ")
+        req.push_str(enc)
+        req.push_str("\r\n")
+    }
+    req.push_str("Connection: keep-alive\r\n\r\n")
+    std.sys.Net.send(fd, req.view_of()) catch { _ => fail ProxyFetchError { message: "http CONNECT send failed" } }
+
+    let rx = std.bytes.Bytes.with_capacity(512u64)
+    let found = false
+    while rx.len() < 16_384u64 {
+        if std.sys.Clock.now() >= deadline_ns {
+            fail ProxyFetchError { message: "http CONNECT timed out" }
+        }
+        let n = std.sys.Net.recv_upto(fd, mut rx, 1u64) catch {
+            _ => fail ProxyFetchError { message: "http CONNECT read error" }
+        }
+        if n == 0u64 {
+            fail ProxyFetchError { message: "http CONNECT EOF" }
+        }
+        let l = rx.len()
+        let rv = rx.view_of()
+        if l >= 4u64 && rv[l - 4u64] == '\r' && rv[l - 3u64] == '\n' && rv[l - 2u64] == '\r' && rv[l - 1u64] == '\n' {
+            found = true
+            break
+        }
+    }
+    if !found {
+        fail ProxyFetchError { message: "http CONNECT header too large" }
+    }
+    let text = rx.to_str() catch { std.Malformed { .. } => fail ProxyFetchError { message: "bad CONNECT response" } }
+    if !text.starts_with("HTTP/1.1 200") && !text.starts_with("HTTP/1.0 200") {
+        fail ProxyFetchError { message: "http CONNECT rejected by proxy" }
+    }
+}
+
+priv fn read_plain_reply(fd: std.os.Fd, max_bytes: u64, deadline_ns: u64) -> (u16, Vec<u8>) needs { std.sys.Net, std.sys.Clock } fails { ProxyFetchError } {
+    let rx = std.bytes.Bytes.with_capacity(4096u64)
+    let cap = max_bytes + 65_536u64
+    while rx.len() < cap {
+        if std.sys.Clock.now() >= deadline_ns {
+            fail ProxyFetchError { message: "proxy HTTP reply timed out" }
+        }
+        let n = std.sys.Net.recv_upto(fd, mut rx, 16_384u64) catch {
+            _ => fail ProxyFetchError { message: "proxy HTTP read error" }
+        }
+        if n == 0u64 {
+            break
+        }
+    }
+    let reply = http.parse_reply_bounded(rx.view_of(), false, max_bytes) catch {
+        _ => fail ProxyFetchError { message: "invalid HTTP reply via proxy" }
+    }
+    (reply.status, reply.body)
+}
+
+priv fn drive_tls_handshake(move hs: tls.io.Handshake, deadline_ns: u64) -> tls.io.Stream needs { std.sys.Net, std.sys.Clock } fails { ProxyFetchError } {
+    loop {
+        if std.sys.Clock.now() >= deadline_ns {
+            hs.close()
+            fail ProxyFetchError { message: "TLS handshake via proxy timed out" }
+        }
+        let drv = hs.drive(std.sys.Clock.now() / 1_000_000u64) catch {
+            _ => fail ProxyFetchError { message: "TLS handshake via proxy failed" }
+        }
+        match move drv {
+            tls.io.Drive.Open { stream } => return stream,
+            tls.io.Drive.Waiting { hs: next_hs } => {
+                hs = next_hs
+                std.sys.Clock.sleep(std.time.millis(5i64))
+            },
+        }
+    }
+}
+
+priv fn run_tls_http_get(
+    move fd: std.os.Fd,
+    parsed_url: http.Url,
+    head: str,
+    timeout_ms: u64,
+    max_bytes: u64,
+    deadline_ns: u64,
+) -> (u16, Vec<u8>) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { ProxyFetchError } {
+    let sni = tls.ServerName.parse(parsed_url.host) catch {
+        _ => {
+            std.sys.Net.close_quiet(move fd)
+            fail ProxyFetchError { message: "invalid TLS server name ${parsed_url.host}" }
+        }
+    }
+    let roots = tls.TrustStore.system() catch {
+        _ => {
+            std.sys.Net.close_quiet(move fd)
+            fail ProxyFetchError { message: "failed to load system TLS roots" }
+        }
+    }
+    let rand_bytes = std.sys.Random.bytes(32u64) catch {
+        _ => {
+            std.sys.Net.close_quiet(move fd)
+            fail ProxyFetchError { message: "RNG failure for TLS" }
+        }
+    }
+    let seed: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        if i < rand_bytes.len() {
+            seed[i] = rand_bytes[i]
+        }
+    }
+    let tcfg = tls.ClientConfig {
+        server_name: sni,
+        roots: roots,
+        alpn: ["http/1.1"],
+    }
+    let now_ms = std.sys.Clock.now() / 1_000_000u64
+    let hs = tls.io.Handshake.client(move tcfg, move fd, seed, std.sys.Clock.wall(), now_ms, timeout_ms)
+    let stream = drive_tls_handshake(move hs, deadline_ns)?
+
+    let (stream2, wf) = stream.write(std.bytes.of_str(head).view_of())
+    if wf is tls.io.Flow.Failed { .. } {
+        stream2.close()
+        fail ProxyFetchError { message: "TLS write failed via proxy" }
+    }
+    stream = stream2
+    loop {
+        if std.sys.Clock.now() >= deadline_ns {
+            stream.close()
+            fail ProxyFetchError { message: "TLS flush timed out" }
+        }
+        match stream.flush() {
+            tls.io.Flush.Done => break,
+            tls.io.Flush.Pending => std.sys.Clock.sleep(std.time.millis(2i64)),
+            tls.io.Flush.Failed { .. } => {
+                stream.close()
+                fail ProxyFetchError { message: "TLS flush failed" }
+            },
+        }
+    }
+
+    let rx = std.bytes.Bytes.with_capacity(4096u64)
+    let cap = max_bytes + 65_536u64
+    loop {
+        if rx.len() >= cap {
+            break
+        }
+        if std.sys.Clock.now() >= deadline_ns {
+            stream.close()
+            fail ProxyFetchError { message: "TLS read timed out via proxy" }
+        }
+        let (next_s, flow) = stream.read(mut rx)
+        stream = next_s
+        match flow {
+            tls.io.Flow.Moved { .. } => (),
+            tls.io.Flow.Blocked => std.sys.Clock.sleep(std.time.millis(2i64)),
+            tls.io.Flow.Ended => break,
+            tls.io.Flow.Failed { .. } => {
+                stream.close()
+                fail ProxyFetchError { message: "TLS read failed via proxy" }
+            },
+        }
+    }
+    stream.close()
+
+    let reply = http.parse_reply_bounded(rx.view_of(), false, max_bytes) catch {
+        _ => fail ProxyFetchError { message: "invalid HTTPS reply via proxy" }
+    }
+    (reply.status, reply.body)
+}
+
+pub fn proxy_http_get(
+    proxy_url: str,
+    target_url: str,
+    timeout_ms: u64,
+    max_bytes: u64,
+) -> (u16, Vec<u8>) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { ProxyFetchError } {
+    let proxy = parse_proxy_url(proxy_url)?
+    let parsed_url = http.parse_url(target_url) catch {
+        _ => fail ProxyFetchError { message: "invalid target URL for proxy fetch" }
+    }
+    let is_https = parsed_url.scheme is http.Scheme.Https
+    let addr = resolve_socket_addr(proxy.host, proxy.port)?
+    let ts = std.os.Timespec {
+        sec: (timeout_ms / 1000u64).to_i64(),
+        nsec: ((timeout_ms % 1000u64) * 1_000_000u64).to_i64(),
+    }
+    let fd = std.sys.Net.connect(addr, .Some(ts)) catch {
+        _ => fail ProxyFetchError { message: "failed to connect to proxy ${proxy.host}:${proxy.port}" }
+    }
+    let deadline_ns = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+
+    if proxy.scheme is ProxyScheme.Http && !is_https {
+        let req = std.bytes.Bytes.with_capacity(256u64)
+        req.push_str("GET ")
+        req.push_str(target_url)
+        req.push_str(" HTTP/1.1\r\nHost: ")
+        req.push_str(parsed_url.host)
+        if parsed_url.port != 80u16 {
+            req.push_byte(':')
+            req.push_u64(parsed_url.port.to_u64())
+        }
+        req.push_str("\r\nUser-Agent: pulse/1.0\r\n")
+        if !proxy.username.is_empty() || !proxy.password.is_empty() {
+            let cred = "${proxy.username}:${proxy.password}"
+            let enc = std.enc.base64_str(std.bytes.of_str(cred).view_of(), std.enc.Base64.Standard)
+            req.push_str("Proxy-Authorization: Basic ")
+            req.push_str(enc)
+            req.push_str("\r\n")
+        }
+        req.push_str("Connection: close\r\n\r\n")
+        std.sys.Net.send(fd, req.view_of()) catch {
+            _ => {
+                std.sys.Net.close_quiet(move fd)
+                fail ProxyFetchError { message: "HTTP proxy send failed" }
+            }
+        }
+        let res = read_plain_reply(fd, max_bytes, deadline_ns) catch {
+            e => {
+                std.sys.Net.close_quiet(move fd)
+                fail e
+            }
+        }
+        std.sys.Net.close_quiet(move fd)
+        return res
+    }
+
+    if proxy.scheme is ProxyScheme.Socks5 {
+        socks5_handshake(fd, proxy, parsed_url.host, parsed_url.port, deadline_ns) catch {
+            e => {
+                std.sys.Net.close_quiet(move fd)
+                fail e
+            }
+        }
+    } else {
+        http_connect_handshake(fd, proxy, parsed_url.host, parsed_url.port, deadline_ns) catch {
+            e => {
+                std.sys.Net.close_quiet(move fd)
+                fail e
+            }
+        }
+    }
+
+    let head = http.format_request_head(http.Method.Get, parsed_url, "*/*", "User-Agent: pulse/1.0\r\n", 0u64, false) catch {
+        _ => {
+            std.sys.Net.close_quiet(move fd)
+            fail ProxyFetchError { message: "failed to format HTTP request head" }
+        }
+    }
+
+    if is_https {
+        return run_tls_http_get(move fd, parsed_url, head, timeout_ms, max_bytes, deadline_ns)?
+    }
+
+    std.sys.Net.send(fd, std.bytes.of_str(head).view_of()) catch {
+        _ => {
+            std.sys.Net.close_quiet(move fd)
+            fail ProxyFetchError { message: "plain HTTP send over socks5 failed" }
+        }
+    }
+    let res = read_plain_reply(fd, max_bytes, deadline_ns) catch {
+        e => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        }
+    }
+    std.sys.Net.close_quiet(move fd)
+    res
+}
+
+priv fn bytes_find_crlfcrlf(buf: [u8]) -> Option<u64> {
+    if buf.len < 4u64 {
+        return .None
+    }
+    let lim = buf.len - 3u64
+    for i in 0u64..lim {
+        if buf[i] == 13u8 && buf[i + 1u64] == 10u8 && buf[i + 2u64] == 13u8 && buf[i + 3u64] == 10u8 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn parse_status_from_head(buf: [u8]) -> u16 fails { ProxyFetchError } {
+    let sp1: Option<u64> = .None
+    for i in 0u64..buf.len {
+        if buf[i] == ' ' {
+            sp1 = .Some(i)
+            break
+        }
+        if buf[i] == '\r' || buf[i] == '\n' {
+            break
+        }
+    }
+    let .Some(s1) = sp1 else {
+        fail ProxyFetchError { message: "malformed HTTP status line" }
+    }
+    if s1 + 4u64 > buf.len {
+        fail ProxyFetchError { message: "short HTTP status line" }
+    }
+    let code_s = std.text.from_utf8_slice(buf[s1 + 1u64..s1 + 4u64]) catch {
+        std.Malformed { .. } => fail ProxyFetchError { message: "invalid UTF-8 in status code" }
+    }
+    let n = std.num.parse_u64(code_s) catch {
+        _ => fail ProxyFetchError { message: "invalid HTTP status code: $code_s" }
+    }
+    if n < 100u64 || n > 599u64 {
+        fail ProxyFetchError { message: "HTTP status out of range: $code_s" }
+    }
+    n.to_u16()
+}
+
+priv fn probe_plain_status(fd: std.os.Fd, deadline_ns: u64) -> u16 needs { std.sys.Net, std.sys.Clock } fails { ProxyFetchError } {
+    let rx = std.bytes.Bytes.with_capacity(512u64)
+    loop {
+        if bytes_find_crlfcrlf(rx.view_of()) is .Some(_) {
+            return parse_status_from_head(rx.view_of())?
+        }
+        if rx.len() >= 16_384u64 {
+            fail ProxyFetchError { message: "probe response headers too large" }
+        }
+        if std.sys.Clock.now() >= deadline_ns {
+            fail ProxyFetchError { message: "probe timed out" }
+        }
+        let n_res: Result<u64, std.sys.IoError> = try {
+            std.Result.Ok(std.sys.Net.recv_upto(fd, mut rx, 1024u64)?)
+        } catch {
+            e => std.Result.Err(e)
+        }
+        match n_res {
+            std.Result.Ok(n) => {
+                if n == 0u64 {
+                    if rx.len() >= 12u64 {
+                        return parse_status_from_head(rx.view_of())?
+                    }
+                    fail ProxyFetchError { message: "probe EOF before response" }
+                }
+            },
+            std.Result.Err(e) => {
+                if e.kind is std.sys.IoKind.WouldBlock {
+                    std.sys.Clock.sleep(std.time.millis(2i64))
+                } else {
+                    fail ProxyFetchError { message: "probe read error" }
+                }
+            },
+        }
+    }
+}
+
+priv fn probe_tls_status(
+    move fd: std.os.Fd,
+    parsed_url: http.Url,
+    head: str,
+    timeout_ms: u64,
+    deadline_ns: u64,
+) -> u16 needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { ProxyFetchError } {
+    let sni = tls.ServerName.parse(parsed_url.host) catch {
+        _ => {
+            std.sys.Net.close_quiet(move fd)
+            fail ProxyFetchError { message: "invalid TLS server name ${parsed_url.host}" }
+        }
+    }
+    let roots = tls.TrustStore.system() catch {
+        _ => {
+            std.sys.Net.close_quiet(move fd)
+            fail ProxyFetchError { message: "failed to load system TLS roots" }
+        }
+    }
+    let rand_bytes = std.sys.Random.bytes(32u64) catch {
+        _ => {
+            std.sys.Net.close_quiet(move fd)
+            fail ProxyFetchError { message: "RNG failure for TLS" }
+        }
+    }
+    let seed: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        if i < rand_bytes.len() {
+            seed[i] = rand_bytes[i]
+        }
+    }
+    let tcfg = tls.ClientConfig {
+        server_name: sni,
+        roots: roots,
+        alpn: ["http/1.1"],
+    }
+    let now_ms = std.sys.Clock.now() / 1_000_000u64
+    let hs = tls.io.Handshake.client(move tcfg, move fd, seed, std.sys.Clock.wall(), now_ms, timeout_ms)
+    let stream = drive_tls_handshake(move hs, deadline_ns)?
+
+    let (stream2, wf) = stream.write(std.bytes.of_str(head).view_of())
+    if wf is tls.io.Flow.Failed { .. } {
+        stream2.close()
+        fail ProxyFetchError { message: "TLS probe write failed" }
+    }
+    stream = stream2
+    loop {
+        if std.sys.Clock.now() >= deadline_ns {
+            stream.close()
+            fail ProxyFetchError { message: "TLS probe flush timed out" }
+        }
+        match stream.flush() {
+            tls.io.Flush.Done => break,
+            tls.io.Flush.Pending => std.sys.Clock.sleep(std.time.millis(2i64)),
+            tls.io.Flush.Failed { .. } => {
+                stream.close()
+                fail ProxyFetchError { message: "TLS probe flush failed" }
+            },
+        }
+    }
+
+    let rx = std.bytes.Bytes.with_capacity(512u64)
+    loop {
+        if bytes_find_crlfcrlf(rx.view_of()) is .Some(_) {
+            let st = parse_status_from_head(rx.view_of()) catch {
+                e => {
+                    stream.close()
+                    fail e
+                }
+            }
+            stream.close()
+            return st
+        }
+        if rx.len() >= 16_384u64 {
+            stream.close()
+            fail ProxyFetchError { message: "TLS probe headers too large" }
+        }
+        if std.sys.Clock.now() >= deadline_ns {
+            stream.close()
+            fail ProxyFetchError { message: "TLS probe timed out" }
+        }
+        let (next_s, flow) = stream.read(mut rx)
+        stream = next_s
+        match flow {
+            tls.io.Flow.Moved { .. } => (),
+            tls.io.Flow.Blocked => std.sys.Clock.sleep(std.time.millis(2i64)),
+            tls.io.Flow.Ended => {
+                let st = parse_status_from_head(rx.view_of()) catch {
+                    e => {
+                        stream.close()
+                        fail e
+                    }
+                }
+                stream.close()
+                return st
+            },
+            tls.io.Flow.Failed { .. } => {
+                stream.close()
+                fail ProxyFetchError { message: "TLS probe read failed" }
+            },
+        }
+    }
+}
+
+/// Fast HTTP/HTTPS status probe over a SOCKS5/HTTP proxy.
+/// Stops reading immediately once response headers arrive (ideal for 204 generate_204).
+/// Returns (http_status, rtt_ms).
+pub fn proxy_http_probe(
+    proxy_url: str,
+    target_url: str,
+    timeout_ms: u64,
+) -> (u16, u64) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { ProxyFetchError } {
+    let t0 = std.sys.Clock.now()
+    let proxy = parse_proxy_url(proxy_url)?
+    let parsed_url = http.parse_url(target_url) catch {
+        _ => fail ProxyFetchError { message: "invalid probe URL" }
+    }
+    let is_https = parsed_url.scheme is http.Scheme.Https
+    let addr = resolve_socket_addr(proxy.host, proxy.port)?
+    let ts = std.os.Timespec {
+        sec: (timeout_ms / 1000u64).to_i64(),
+        nsec: ((timeout_ms % 1000u64) * 1_000_000u64).to_i64(),
+    }
+    let fd = std.sys.Net.connect(addr, .Some(ts)) catch {
+        _ => fail ProxyFetchError { message: "probe connect failed" }
+    }
+    std.sys.Net.set_nonblocking(fd, true) catch {
+        _ => {
+            std.sys.Net.close_quiet(move fd)
+            fail ProxyFetchError { message: "failed to set probe socket nonblocking" }
+        }
+    }
+    let deadline_ns = t0 + timeout_ms * 1_000_000u64
+
+    if proxy.scheme is ProxyScheme.Socks5 {
+        socks5_handshake(fd, proxy, parsed_url.host, parsed_url.port, deadline_ns) catch {
+            e => {
+                std.sys.Net.close_quiet(move fd)
+                fail e
+            }
+        }
+    } else {
+        http_connect_handshake(fd, proxy, parsed_url.host, parsed_url.port, deadline_ns) catch {
+            e => {
+                std.sys.Net.close_quiet(move fd)
+                fail e
+            }
+        }
+    }
+
+    let head = http.format_request_head(http.Method.Get, parsed_url, "*/*", "User-Agent: pulse-prober/1.0\r\n", 0u64, false) catch {
+        _ => {
+            std.sys.Net.close_quiet(move fd)
+            fail ProxyFetchError { message: "failed to format probe request" }
+        }
+    }
+
+    let st: u16 = if is_https {
+        probe_tls_status(move fd, parsed_url, head, timeout_ms, deadline_ns)?
+    } else {
+        let hbuf = std.bytes.Bytes.with_capacity(head.len())
+        hbuf.push_str(head)
+        send_all_nb(fd, hbuf, deadline_ns) catch {
+            e => {
+                std.sys.Net.close_quiet(move fd)
+                fail e
+            }
+        }
+        let s = probe_plain_status(fd, deadline_ns) catch {
+            e => {
+                std.sys.Net.close_quiet(move fd)
+                fail e
+            }
+        }
+        std.sys.Net.close_quiet(move fd)
+        s
+    }
+    let now = std.sys.Clock.now()
+    let rtt_ms: u64 = if now > t0 { (now - t0) / 1_000_000u64 } else { 1u64 }
+    (st, if rtt_ms == 0u64 { 1u64 } else { rtt_ms })
+}

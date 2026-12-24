@@ -1,0 +1,121 @@
+namespace page;
+
+pub const HAPP_V3_MODULUS_HEX: str = "9417ad034c236da8fe87ba09fddfe1a4dad7bc072e84e74518415c7c2c525b22f35a4e12010d3982d684199c9eb536b1daea9a822f474fa95aa544947b64bc9cc2c97f92be2c4b3d4d8ae1841771fc1d0119a840fa53c96bb9d4c29ed67d4992178862afec646b90291e3ce40109fa71d1ba14ab523e0ab5ad844f7758d17f699a107c223ff7bf8ea7572cf3f448506359332dfe3a140e013bbff206181d0b43b9863c09609b1c141d5a8fe1b26767fff9b0d2f158c8ed6073988da57e962c4d49f84533731d067763a649a049f9a00f9b984180cbdbd4c393a12efb17ad504aabcbcc923e351b3567435c28254163310c68daa985cc5a0c4103550a8d4056c1b82be7229327b993aa1958102f43e55fcb3a729dea94d2bda3319075f093c8415af50d580c7301fe4967b1151378edd23ebcdbefe19e62ff872994138e32306d6009c5af4a907705394aa0c9e5e32ad36a499d91b01278546437788c45ec1a21e9ef321cc98757eaef1c17f78a2d75de5e2c1daf4456afae784e70dd8924090a4e7c7d770430169184920fbc53ad77f937e6fdff36979e9f15ea0537df1d0f699414b159a1e279086f3565e5eb1fcde7888d23a17eebb6801920f5b3ab763565bfd9abe90ada1488869858d7bd94becf17d90a7669cf54a133ccef5b5446c03d22f3cdbd4c12228fda2a55f9284dc8544d2d8deeedc165cbe466f5b1f717473b"
+
+pub const HAPP_V4_MODULUS_HEX: str = "dd46743372f82be5a3337be46d09f3a331e0fdc45b117bd0ea2e00f1154de0e337acaf64534d45763ca8220cb0bdef0e10ab059d5c044590106754ebbfad0186668cefa410104f8452520e2fd129c0a586b532f99580b5b13f5724c34fdff088d203f9c30408f3c718ff179da4e1015bbd8498e392847526fdbff79be1cf9aac1ce2e80a8f9cd65794b2893f36f5a140e43c528e6208141026b3b0da7e64aa2c54d82102f9712843636bbefecab2030f726483a8a96d931488081e12cf59e93fa1c0d4ef3c8eae5bb51344a671041b2c5a87ab4d9fb271fa21ca93bf737901d6ff0a46430d0e87bd05419aa6ca64a7fb65d5e4aac73f670dbbc611bb39f5c2b54996b222fbcc0f8aa137776afc8e87ddd0f63bb8510b07b612f71ace2f10260e092f5db175d21c463fd67814fe18ce58517c40413fad857a9c0e0f4f252fa3946c72d4902fff43257ed7361df39e0be27fc2ec08dd8c3efc7a5feccba2e057ce006443d0c57d90062d67fd4d1eca563642ff736cb94083a0039ca6637ca443416de074a6e88a30c592be5977ebed8c611d57b343204fc63d4f0844dbe4e79d324e8739878bf071894958ff0d84d2ce1ac7d1870265f4c32178cde57b90391cbc7b8475cd1deef0e6770d28a82a968f45f0abce877ce46eead9b503cb910138dbe12ce34ca7252aea049550156b9268a21fee64ca330bae52983c3e379a7a4aef"
+
+pub const INCY_SEED_HEX: str = "696e63796465657063727970743176323032362e3036ee876a063af704d7b409f1910d9731cc1419081ec08993a01270556873e1ef2dcf510df43b2ab97ea98478eee5f1b1cf80e3a484fc9369316ccd87e54b7997b7"
+
+pub const INCY_K1_FP: str = "b6bf708471cc90043232967660aade86a50b4e57929db2e53c5fa34db624c08c"
+
+@derive(std.Eq, std.Show)
+pub struct CryptoLinkError {
+    pub message: str,
+}
+
+priv fn hex_val(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10u8) }
+    if c >= 'A' && c <= 'F' { return .Some(c - 'A' + 10u8) }
+    .None
+}
+
+pub fn decode_hex_bytes(hex: str) -> Vec<u8> fails { CryptoLinkError } {
+    let raw = std.bytes.of_str(hex)
+    if raw.len() % 2u64 != 0u64 {
+        fail CryptoLinkError { message: "odd hex length" }
+    }
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let .Some(hi) = hex_val(raw[i]) else { fail CryptoLinkError { message: "bad hex digit" } }
+        let .Some(lo) = hex_val(raw[i + 1u64]) else { fail CryptoLinkError { message: "bad hex digit" } }
+        out.push((hi << 4u8) | lo)
+        i += 2u64
+    }
+    out
+}
+
+pub fn rsa_pkcs1_v15_encrypt_raw(n: [u8], e: [u8], msg: [u8]) -> Vec<u8> needs { std.sys.Random } fails { CryptoLinkError } {
+    let k = n.len
+    if k < 11u64 || msg.len > k - 11u64 {
+        fail CryptoLinkError { message: "RSA plaintext too long for modulus" }
+    }
+    let ps_len = k - msg.len - 3u64
+    let em = std.bytes.Bytes.with_capacity(k)
+    em.push_byte(0u8)
+    em.push_byte(2u8)
+    let filled: u64 = 0u64
+    while filled < ps_len {
+        let need = ps_len - filled
+        let draw = std.sys.Random.bytes(need + 16u64) catch {
+            _ => fail CryptoLinkError { message: "RNG failure during RSA padding" }
+        }
+        for i in 0u64..draw.len() {
+            if filled >= ps_len {
+                break
+            }
+            if draw[i] != 0u8 {
+                em.push_byte(draw[i])
+                filled += 1u64
+            }
+        }
+    }
+    em.push_byte(0u8)
+    em.push_bytes(msg)
+    let out = std.bytes.Bytes.with_capacity(k)
+    tls.rsa_modpow(em.view_of(), e, n, mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn happ_crypt3_link(sub_url: str) -> str needs { std.sys.Random } fails { CryptoLinkError } {
+    let n = decode_hex_bytes(HAPP_V3_MODULUS_HEX)?
+    let e: Vec<u8> = [0x01u8, 0x00u8, 0x01u8]
+    let ct = rsa_pkcs1_v15_encrypt_raw(n.view_of(), e.view_of(), std.bytes.of_str(sub_url).view_of())?
+    let b64 = std.enc.base64_str(ct.view_of(), std.enc.Base64.Standard)
+    "happ://crypt3/$b64"
+}
+
+pub fn happ_crypt4_link(sub_url: str) -> str needs { std.sys.Random } fails { CryptoLinkError } {
+    let n = decode_hex_bytes(HAPP_V4_MODULUS_HEX)?
+    let e: Vec<u8> = [0x01u8, 0x00u8, 0x01u8]
+    let ct = rsa_pkcs1_v15_encrypt_raw(n.view_of(), e.view_of(), std.bytes.of_str(sub_url).view_of())?
+    let b64 = std.enc.base64_str(ct.view_of(), std.enc.Base64.Standard)
+    "happ://crypt4/$b64"
+}
+
+pub fn incy_crypt1_link(sub_url: str, name: str) -> str needs { std.sys.Random } fails { CryptoLinkError } {
+    let seed = decode_hex_bytes(INCY_SEED_HEX)?
+    let k1 = std.crypto.sha256(seed.view_of())
+    let fp_bytes = std.crypto.sha256(k1)
+    let fp = std.enc.hex_32(fp_bytes)
+    if fp != INCY_K1_FP {
+        fail CryptoLinkError { message: "INCY K1 fingerprint mismatch" }
+    }
+    let plain = std.bytes.Bytes.with_capacity(sub_url.len() + name.len() + 32u64)
+    plain.push_str("{\"name\":")
+    plain.push_str(std.json.encode(name))
+    plain.push_str(",\"url\":")
+    plain.push_str(std.json.encode(sub_url))
+    plain.push_str("}")
+
+    let iv = std.sys.Random.bytes(12u64) catch {
+        _ => fail CryptoLinkError { message: "RNG failure during AES-GCM" }
+    }
+    let sealed = std.bytes.Bytes.with_capacity(12u64 + plain.len() + 16u64)
+    sealed.push_bytes(iv.view_of())
+    std.crypto.aes_gcm_seal(k1, iv.view_of(), [], plain.view_of(), mut sealed) catch {
+        _ => fail CryptoLinkError { message: "AES-256-GCM seal failed" }
+    }
+    let b64 = std.enc.base64_str(sealed.view_of(), std.enc.Base64.UrlNoPad)
+    "incy://crypt1/$b64"
+}
+
+pub fn generate_csp_nonce() -> str needs { std.sys.Random } {
+    let raw = std.sys.Random.bytes(16u64) catch { _ => return "00112233445566778899aabbccddeeff" }
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    for b in raw {
+        out.push_hex(b.to_u64(), 2u64, std.enc.Case.Lower)
+    }
+    out.to_str() catch { std.Malformed { .. } => "00112233445566778899aabbccddeeff" }
+}

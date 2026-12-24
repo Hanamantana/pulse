@@ -1,0 +1,345 @@
+namespace prober;
+
+pub struct ProbeTarget {
+    pub source_name: str,
+    pub cache_key: str,
+    pub node_idx: u64,
+    pub probe_user: str,
+    pub orig_tag: str,
+    pub address: str,
+    pub outbound_json: str,
+}
+
+priv fn extract_host_port_from_obj(fields: [codec.JsonField]) -> Option<str> {
+    let addr = codec.json_obj_get_str(fields, "address") ?? ""
+    if addr.is_empty() {
+        return .None
+    }
+    if codec.json_obj_get_u64(fields, "port") is .Some(p) {
+        return .Some("${addr}:${p}")
+    }
+    .Some(addr)
+}
+
+priv fn extract_outbound_address(fields: [codec.JsonField], fallback: str) -> str {
+    if codec.json_obj_get(fields, "settings") is .Some(.Obj(sf)) {
+        if codec.json_obj_get(sf.view_of(), "vnext") is .Some(.Arr(arr)) {
+            if arr.len() > 0u64 {
+                if arr[0u64] is .Obj(v0) {
+                    if extract_host_port_from_obj(v0.view_of()) is .Some(hp) {
+                        return hp
+                    }
+                }
+            }
+        }
+        if codec.json_obj_get(sf.view_of(), "servers") is .Some(.Arr(arr)) {
+            if arr.len() > 0u64 {
+                if arr[0u64] is .Obj(s0) {
+                    if extract_host_port_from_obj(s0.view_of()) is .Some(hp) {
+                        return hp
+                    }
+                }
+            }
+        }
+        if codec.json_obj_get(sf.view_of(), "peers") is .Some(.Arr(arr)) {
+            if arr.len() > 0u64 {
+                if arr[0u64] is .Obj(p0) {
+                    if codec.json_obj_get_str(p0.view_of(), "endpoint") is .Some(ep) {
+                        if !ep.is_empty() {
+                            return ep
+                        }
+                    }
+                }
+            }
+        }
+        if extract_host_port_from_obj(sf.view_of()) is .Some(hp) {
+            return hp
+        }
+    }
+    fallback.clone()
+}
+
+priv fn flatten_v26_settings(proto: str, sf: [codec.JsonField]) -> Option<Vec<codec.JsonField>> {
+    let p = netutil.ascii_lower(proto)
+    if p == "vless" || p == "vmess" {
+        let .Some(.Arr(vnext)) = codec.json_obj_get(sf, "vnext") else {
+            return .None
+        }
+        if vnext.len() == 0u64 {
+            return .None
+        }
+        let .Obj(v0) = vnext[0u64] else {
+            return .None
+        }
+        let out: Vec<codec.JsonField> = []
+        for f in sf {
+            if f.key != "vnext" {
+                out.push(f.clone())
+            }
+        }
+        for f in v0 {
+            if f.key != "users" {
+                codec.json_obj_set(mut out, f.key, f.value.clone())
+            }
+        }
+        if codec.json_obj_get(v0.view_of(), "users") is .Some(.Arr(users)) {
+            if users.len() > 0u64 {
+                if users[0u64] is .Obj(u0) {
+                    for uf in u0 {
+                        codec.json_obj_set(mut out, uf.key, uf.value.clone())
+                    }
+                }
+            }
+        }
+        return .Some(out)
+    }
+    if p == "trojan" || p == "shadowsocks" || p == "socks" || p == "http" {
+        let .Some(.Arr(srvs)) = codec.json_obj_get(sf, "servers") else {
+            return .None
+        }
+        if srvs.len() == 0u64 {
+            return .None
+        }
+        let .Obj(s0) = srvs[0u64] else {
+            return .None
+        }
+        let out: Vec<codec.JsonField> = []
+        for f in sf {
+            if f.key != "servers" {
+                out.push(f.clone())
+            }
+        }
+        for f in s0 {
+            codec.json_obj_set(mut out, f.key, f.value.clone())
+        }
+        return .Some(out)
+    }
+    .None
+}
+
+priv fn is_private_ipv4(ip: u32) -> bool {
+    let b0 = (ip >> 24u32) & 0xffu32
+    let b1 = (ip >> 16u32) & 0xffu32
+    if b0 == 10u32 || b0 == 127u32 || b0 == 0u32 {
+        return true
+    }
+    if b0 == 172u32 && b1 >= 16u32 && b1 <= 31u32 {
+        return true
+    }
+    if b0 == 192u32 && b1 == 168u32 {
+        return true
+    }
+    if b0 == 169u32 && b1 == 254u32 {
+        return true
+    }
+    if b0 == 100u32 && b1 >= 64u32 && b1 <= 127u32 {
+        return true
+    }
+    false
+}
+
+priv fn is_public_ip_host(address: str) -> bool {
+    let host = match netutil.parse_host_port(address) {
+        .Some((h, _)) => h,
+        .None => address.trim(),
+    }
+    if host.is_empty() {
+        return false
+    }
+    if netutil.parse_ipv4(host) is .Some(ip4) {
+        return !is_private_ipv4(ip4)
+    }
+    if host.contains(":") {
+        let l = netutil.ascii_lower(host)
+        if l == "::1" || l == "::" || l.starts_with("fc") || l.starts_with("fd") || l.starts_with("fe80") {
+            return false
+        }
+        return true
+    }
+    false
+}
+
+priv fn is_plaintext_public_vless_or_trojan(fields: [codec.JsonField], address: str) -> bool {
+    let proto = netutil.ascii_lower(codec.json_obj_get_str(fields, "protocol") ?? "")
+    if proto != "vless" && proto != "trojan" {
+        return false
+    }
+    let sec = ""
+    if codec.json_obj_get(fields, "streamSettings") is .Some(.Obj(ss)) {
+        sec = netutil.ascii_lower(codec.json_obj_get_str(ss.view_of(), "security") ?? "")
+    }
+    if sec == "tls" || sec == "reality" {
+        return false
+    }
+    if proto == "vless" {
+        let enc = ""
+        if codec.json_obj_get(fields, "settings") is .Some(.Obj(sf)) {
+            enc = netutil.ascii_lower(codec.json_obj_get_str(sf.view_of(), "encryption") ?? "")
+            if enc.is_empty() {
+                if codec.json_obj_get(sf.view_of(), "vnext") is .Some(.Arr(vn)) {
+                    if vn.len() > 0u64 {
+                        if vn[0u64] is .Obj(v0) {
+                            if codec.json_obj_get(v0.view_of(), "users") is .Some(.Arr(us)) {
+                                if us.len() > 0u64 {
+                                    if us[0u64] is .Obj(u0) {
+                                        enc = netutil.ascii_lower(codec.json_obj_get_str(u0.view_of(), "encryption") ?? "")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !enc.is_empty() && enc != "none" {
+            return false
+        }
+    }
+    is_public_ip_host(address)
+}
+
+/// Parses an Xray outbound JSON value, extracts its original tag and endpoint address,
+/// rewrites its "tag" field to `probe_user` for deterministic SOCKS5 routing,
+/// skips plaintext vless/trojan outbounds to public IPs (rejected by ferrum/Xray 26),
+/// and optionally flattens legacy vnext/servers settings for Xray 26+.
+pub fn rewrite_outbound_for_probe(
+    val: codec.JsonVal,
+    probe_user: str,
+    flatten_v26: bool,
+) -> Option<(str, str, str)> {
+    let parsed_val: codec.JsonVal = match val {
+        .Raw(s) => {
+            let bs = std.bytes.of_str(s)
+            codec.json_parse(bs.view_of()) catch { _ => return .None }
+        },
+        .Obj(fs) => codec.JsonVal.Obj(fs.clone()),
+        _ => return .None,
+    }
+    let .Obj(fs) = parsed_val else {
+        return .None
+    }
+    let orig_tag = codec.json_obj_get_str(fs.view_of(), "tag") ?? probe_user.clone()
+    let address = extract_outbound_address(fs.view_of(), orig_tag.clone())
+    if is_plaintext_public_vless_or_trojan(fs.view_of(), address) {
+        return .None
+    }
+    let fs2 = fs.clone()
+    codec.json_obj_set(mut fs2, "tag", codec.JsonVal.Str(probe_user.clone()))
+    if flatten_v26 {
+        let proto = codec.json_obj_get_str(fs.view_of(), "protocol") ?? ""
+        if codec.json_obj_get(fs.view_of(), "settings") is .Some(.Obj(sf)) {
+            if flatten_v26_settings(proto, sf.view_of()) is .Some(flat) {
+                codec.json_obj_set(mut fs2, "settings", codec.JsonVal.Obj(flat))
+            }
+        }
+    }
+    let rewritten = codec.json_stringify_str(codec.JsonVal.Obj(fs2))
+    .Some((orig_tag, address, rewritten))
+}
+
+/// Collects probe targets across all builtin-checked sources from their raw payloads.
+pub fn build_probe_targets(
+    sources: [injector.SourceSpec],
+    raw_payloads: [Option<injector.SourcePayload>],
+    flatten_v26: bool,
+) -> Vec<ProbeTarget> {
+    let out: Vec<ProbeTarget> = []
+    let counter: u64 = 0u64
+    let n = sources.len
+    if raw_payloads.len < n {
+        n = raw_payloads.len
+    }
+    for si in 0u64..n {
+        let src = sources[si]
+        if !(src.checker_mode is injector.CheckerMode.Builtin) {
+            continue
+        }
+        let .Some(payload) = raw_payloads[si] else {
+            continue
+        }
+        for ni in 0u64..payload.xray_outbounds.len() {
+            let user = "p_${counter}"
+            if rewrite_outbound_for_probe(payload.xray_outbounds[ni], user, flatten_v26) is .Some((orig_tag, addr, ob_json)) {
+                out.push(ProbeTarget {
+                    source_name: src.name.clone(),
+                    cache_key: src.cache_key.clone(),
+                    node_idx: ni,
+                    probe_user: user,
+                    orig_tag: orig_tag,
+                    address: addr,
+                    outbound_json: ob_json,
+                })
+                counter += 1u64
+            }
+        }
+    }
+    out
+}
+
+priv fn fnv1a_update_str(h: u64, s: str) -> u64 {
+    let bs = std.bytes.of_str(s)
+    std.hash.fnv1a_from(h, bs.view_of())
+}
+
+/// Deterministic 64-bit hash of the current probe topology.
+/// Xray is only restarted when this hash changes.
+pub fn compute_topology_hash(targets: [ProbeTarget]) -> u64 {
+    if targets.len == 0u64 {
+        return 0u64
+    }
+    let h: u64 = 14695981039346656037u64
+    for t in targets {
+        h = fnv1a_update_str(h, t.source_name)
+        h = fnv1a_update_str(h, "\n")
+        h = fnv1a_update_str(h, t.probe_user)
+        h = fnv1a_update_str(h, "\n")
+        h = fnv1a_update_str(h, t.outbound_json)
+        h = fnv1a_update_str(h, "\n")
+    }
+    if h == 0u64 { 1u64 } else { h }
+}
+
+/// Generates a minimal, in-memory Xray JSON config suitable for `xray run -c stdin:`.
+/// Exposes a single password-authenticated SOCKS5 inbound on 127.0.0.1:<port>
+/// routing each `p_<k>` user deterministically to outbound `p_<k>`.
+pub fn build_xray_probe_config(port: u16, secret: str, targets: [ProbeTarget]) -> str {
+    let cap: u64 = 512u64 + targets.len * 384u64
+    let out = std.bytes.Bytes.with_capacity(cap)
+    let enc_secret = std.json.encode(secret)
+
+    out.push_str("{\"log\":{\"loglevel\":\"none\"},\"inbounds\":[{\"tag\":\"probe-in\",\"listen\":\"127.0.0.1\",\"port\":")
+    out.push_u64(port.to_u64())
+    out.push_str(",\"protocol\":\"socks\",\"settings\":{\"auth\":\"password\",\"accounts\":[")
+    for i in 0u64..targets.len {
+        if i > 0u64 {
+            out.push_byte(',')
+        }
+        out.push_str("{\"user\":")
+        out.push_str(std.json.encode(targets[i].probe_user))
+        out.push_str(",\"pass\":")
+        out.push_str(enc_secret)
+        out.push_byte('}')
+    }
+    out.push_str("],\"udp\":false}}],\"outbounds\":[")
+    for i in 0u64..targets.len {
+        if i > 0u64 {
+            out.push_byte(',')
+        }
+        out.push_str(targets[i].outbound_json)
+    }
+    out.push_str("],\"routing\":{\"domainStrategy\":\"AsIs\",\"rules\":[")
+    for i in 0u64..targets.len {
+        if i > 0u64 {
+            out.push_byte(',')
+        }
+        let u = std.json.encode(targets[i].probe_user)
+        out.push_str("{\"type\":\"field\",\"inboundTag\":[\"probe-in\"],\"user\":[")
+        out.push_str(u)
+        out.push_str("],\"outboundTag\":")
+        out.push_str(u)
+        out.push_byte('}')
+    }
+    out.push_str("]}}")
+
+    out.to_str() catch { std.Malformed { .. } => "{}" }
+}

@@ -1,0 +1,107 @@
+namespace injector;
+
+@derive(std.Eq, std.Show)
+pub struct CheckerError {
+    pub message: str,
+}
+
+pub struct CheckerSnapshot {
+    pub online: std.SecureMap<str, bool>,
+}
+
+pub fn parse_checker_proxies(body: [u8]) -> CheckerSnapshot needs { std.sys.Random } fails { CheckerError } {
+    let doc = codec.json_parse(body) catch {
+        e => fail CheckerError { message: "invalid checker JSON: ${e.message}" }
+    }
+    let arr_opt: Option<Vec<codec.JsonVal>> = match move doc {
+        .Arr(items) => .Some(items),
+        .Obj(fields) => {
+            if codec.json_obj_get(fields.view_of(), "proxies") is .Some(pv) {
+                if pv is .Arr(items) { .Some(items.clone()) } else { .None }
+            } else if codec.json_obj_get(fields.view_of(), "data") is .Some(dv) {
+                if dv is .Arr(items) { .Some(items.clone()) } else { .None }
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+    let .Some(items) = arr_opt else {
+        fail CheckerError { message: "checker response has no proxy array" }
+    }
+    let online: std.SecureMap<str, bool> = netutil.secure_map_new<bool>()
+    for item in items {
+        if item is .Obj(fs) {
+            let is_online = false
+            if codec.json_obj_get(fs.view_of(), "online") is .Some(ov) {
+                if ov is .Bool(b) { is_online = b }
+            } else if codec.json_obj_get(fs.view_of(), "alive") is .Some(av) {
+                if av is .Bool(b) { is_online = b }
+            } else if codec.json_obj_get_str(fs.view_of(), "status") is .Some(st) {
+                if netutil.ascii_eq_ignore_case(st, "online") || netutil.ascii_eq_ignore_case(st, "ok") || netutil.ascii_eq_ignore_case(st, "up") {
+                    is_online = true
+                }
+            }
+            if !is_online {
+                continue
+            }
+            let addr = codec.json_obj_get_str(fs.view_of(), "address")
+                ?? codec.json_obj_get_str(fs.view_of(), "server")
+                ?? codec.json_obj_get_str(fs.view_of(), "host")
+                ?? ""
+            let port_str = match codec.json_obj_get(fs.view_of(), "port") {
+                .Some(.Num(n)) => n.clone(),
+                .Some(.Str(s)) => s.clone(),
+                _ => "",
+            }
+            if !addr.is_empty() && !port_str.is_empty() {
+                let key = "${netutil.ascii_lower(addr)}:${port_str}"
+                online.insert(move key, true)
+            }
+        }
+    }
+    CheckerSnapshot { online: online }
+}
+
+pub fn fetch_checker_snapshot(url: str, basic_auth: str) -> CheckerSnapshot needs { http.Client, std.sys.Random } fails { CheckerError } {
+    let endpoint = "${url}/api/v1/proxies"
+    let hdrs = http.ClientHeaders.new()
+    if !basic_auth.is_empty() {
+        let b64 = std.enc.base64_str(std.bytes.of_str(basic_auth).view_of(), std.enc.Base64.Standard)
+        hdrs.set("Authorization", "Basic $b64") catch { _ => () }
+    }
+    let creq = http.ClientRequest {
+        method: http.Method.Get,
+        url: endpoint,
+        headers: hdrs,
+        body: http.ClientBody.Empty,
+        timeout: http.ClientTimeout { connect_ms: 3_000u64, headers_ms: 4_000u64, total_ms: 5_000u64, idle_ms: 4_000u64 },
+        max_response_bytes: 8_388_608u64,
+    }
+    let resp = http.Client.execute(creq) catch {
+        e => fail CheckerError { message: "checker HTTP error: ${e.describe()}" }
+    }
+    if resp.status != 200u16 {
+        fail CheckerError { message: "checker status=${resp.status}" }
+    }
+    parse_checker_proxies(resp.body.view_of())?
+}
+
+pub fn filter_nodes_fail_open(nodes: [VlessNode], snap: CheckerSnapshot) -> Vec<VlessNode> {
+    if snap.online.len() == 0u64 {
+        let kept: Vec<VlessNode> = []
+        for n in nodes { kept.push(n.clone()) }
+        return kept
+    }
+    let out: Vec<VlessNode> = []
+    for n in nodes {
+        let key = "${netutil.ascii_lower(n.address)}:${n.port}"
+        if snap.online.get_view(key) is .Some(_) {
+            out.push(n.clone())
+        }
+    }
+    if out.len() == 0u64 {
+        for n in nodes { out.push(n.clone()) }
+    }
+    out
+}

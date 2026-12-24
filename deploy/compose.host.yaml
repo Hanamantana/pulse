@@ -1,0 +1,45 @@
+# Host-networked Docker Compose stack for running pulse behind local Nginx.
+#
+# Uses network_mode: host so pulse can reach:
+#   - Remnawave Panel over localhost or a private VPN mesh (REMNAWAVE_URL)
+#   - Host Nginx reverse-proxy on http://127.0.0.1:4000
+#   - Built-in Xray prober (`checker: builtin` in injectors.yaml, bundled in image)
+#
+# Usage:
+#   curl -fsSLO https://raw.githubusercontent.com/Hanamantana/pulse/v1.0/deploy/compose.host.yaml
+#   curl -fsSL https://raw.githubusercontent.com/Hanamantana/pulse/v1.0/deploy/.env.example -o .env
+#   # Edit .env (REMNAWAVE_URL, REMNAWAVE_TOKEN, SUBPAGE_CONFIG_UUID)
+#   docker compose -f compose.host.yaml up -d
+
+services:
+  pulse:
+    image: ghcr.io/hanamantana/pulse:1.0
+    container_name: pulse
+    network_mode: host
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      LISTEN_ADDR: 127.0.0.1:4000
+      # Uncomment if using injectors.yaml:
+      # INJECTORS_FILE: /app/config/injectors.yaml
+      # Uncomment if using a custom HTML subscription page:
+      # PAGE_TEMPLATE_FILE: /app/config/page.html
+      # Optional Prometheus /metrics listener (leave empty to disable):
+      # METRICS_LISTEN_ADDR: 127.0.0.1:2112
+    volumes:
+      # Optional config mounts (uncomment as needed):
+      # - ./injectors.yaml:/app/config/injectors.yaml:ro
+      # - ./page.html:/app/config/page.html:ro
+      []
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+        compress: "true"

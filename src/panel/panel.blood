@@ -1,0 +1,861 @@
+namespace panel;
+
+@derive(std.Eq, std.Show)
+pub struct PanelError {
+    pub message: str,
+    pub timed_out: bool = false,
+}
+
+pub struct ForwardSubReq {
+    pub path: str,
+    pub method: http.Method,
+    pub user_agent: str,
+    pub accept: str,
+    pub client_ip: str,
+    pub hwid_headers: Vec<(str, str)>,
+    pub strip_happ: bool = false,
+}
+
+pub struct ForwardSubResp {
+    pub status: u16,
+    pub content_type: str,
+    pub extra_headers: str,
+    pub routing_header: str,
+    pub body: Vec<u8>,
+}
+
+pub struct UserDetails {
+    pub id: i64,
+    pub short_uuid: str,
+    pub status: str,
+    pub external_squad_uuid: str,
+    pub internal_squad_uuids: Vec<str>,
+    pub linked_ids: Vec<i64>,
+    pub blocked_hwids: Vec<str>,
+    pub trust_code: str,
+    pub trust_level: i64,
+}
+
+pub struct LinkedUserRef {
+    pub id: i64,
+    pub short_uuid: str,
+    pub status: str,
+}
+
+pub struct LinkedIds {
+    pub ids: Vec<i64>,
+    pub blocked_hwids: Vec<str>,
+    pub trust_code: str,
+    pub trust_level: i64,
+}
+
+pub struct UserAccessInfo {
+    pub matched_squads: Vec<str>,
+    pub trust_code: str,
+    pub trust_level: i64,
+    pub linked_ids: Option<Vec<i64>>,
+}
+
+pub struct HostTemplateInfo {
+    pub template: Option<codec.JsonVal>,
+    pub remark: str,
+}
+
+
+pub struct PanelCache {
+    pub cfg: std.sync.Shared<config.Config>,
+    pub pool: PanelPool,
+    pub users: cache.Loading<str, UserDetails, PanelError>,
+    pub linked_ids: cache.Loading<str, LinkedIds, PanelError>,
+    pub users_by_id: cache.Loading<str, LinkedUserRef, PanelError>,
+    pub host_templates: cache.Loading<str, HostTemplateInfo, PanelError>,
+    pub subpage_configs: cache.Loading<str, ParsedSubpageConfig, PanelError>,
+}
+
+priv fn default_panel_loading_cfg() -> cache.Loading.Config {
+    cache.Loading.Config {
+        max_entries: 4096u64,
+        policy: cache.Policy.Lru,
+        ttl_ns: 60_000_000_000u64,
+        stale_ns: 300_000_000_000u64,
+        retry_ns: 15_000_000_000u64,
+        refresh_queue: 64u64,
+    }
+}
+
+pub fn PanelCache.new(cfg: config.Config) -> PanelCache fails { PanelError } {
+    let users = cache.Loading.new<str, UserDetails, PanelError>(default_panel_loading_cfg()) catch {
+        _ => fail PanelError { message: "failed to init users cache" }
+    }
+    let linked_ids = cache.Loading.new<str, LinkedIds, PanelError>(default_panel_loading_cfg()) catch {
+        _ => {
+            users.close(); cache.Loading.release(move users)
+            fail PanelError { message: "failed to init linked_ids cache" }
+        }
+    }
+    let users_by_id = cache.Loading.new<str, LinkedUserRef, PanelError>(default_panel_loading_cfg()) catch {
+        _ => {
+            users.close(); cache.Loading.release(move users)
+            linked_ids.close(); cache.Loading.release(move linked_ids)
+            fail PanelError { message: "failed to init users_by_id cache" }
+        }
+    }
+    let host_templates = cache.Loading.new<str, HostTemplateInfo, PanelError>(cache.Loading.Config {
+        max_entries: 64u64,
+        policy: cache.Policy.Lru,
+        ttl_ns: 300_000_000_000u64,
+        stale_ns: 900_000_000_000u64,
+        retry_ns: 30_000_000_000u64,
+        refresh_queue: 16u64,
+    }) catch {
+        _ => {
+            users.close(); cache.Loading.release(move users)
+            linked_ids.close(); cache.Loading.release(move linked_ids)
+            users_by_id.close(); cache.Loading.release(move users_by_id)
+            fail PanelError { message: "failed to init host_templates cache" }
+        }
+    }
+    let subpage_configs = cache.Loading.new<str, ParsedSubpageConfig, PanelError>(cache.Loading.Config {
+        max_entries: 16u64,
+        policy: cache.Policy.Lru,
+        ttl_ns: 300_000_000_000u64,
+        stale_ns: 1_800_000_000_000u64,
+        retry_ns: 30_000_000_000u64,
+        refresh_queue: 8u64,
+    }) catch {
+        _ => {
+            users.close(); cache.Loading.release(move users)
+            linked_ids.close(); cache.Loading.release(move linked_ids)
+            users_by_id.close(); cache.Loading.release(move users_by_id)
+            host_templates.close(); cache.Loading.release(move host_templates)
+            fail PanelError { message: "failed to init subpage_configs cache" }
+        }
+    }
+    PanelCache {
+        cfg: std.sync.Shared.new(cfg.clone()),
+        pool: PanelPool.new(cfg.remnawave_url),
+        users: users,
+        linked_ids: linked_ids,
+        users_by_id: users_by_id,
+        host_templates: host_templates,
+        subpage_configs: subpage_configs,
+    }
+}
+
+pub fn PanelCache.close(move pc: PanelCache) needs { std.sys.Net, std.sys.Poll } {
+    pc.users.close()
+    pc.linked_ids.close()
+    pc.users_by_id.close()
+    pc.host_templates.close()
+    pc.subpage_configs.close()
+    cache.Loading.release(move pc.users)
+    cache.Loading.release(move pc.linked_ids)
+    cache.Loading.release(move pc.users_by_id)
+    cache.Loading.release(move pc.host_templates)
+    cache.Loading.release(move pc.subpage_configs)
+    PanelPool.close(move pc.pool)
+    std.sync.Shared.release(move pc.cfg)
+}
+
+pub fn panel_timeout() -> http.ClientTimeout {
+    http.ClientTimeout {
+        connect_ms: config.PANEL_TIMEOUT_MS,
+        headers_ms: config.PANEL_TIMEOUT_MS,
+        total_ms: config.PANEL_TIMEOUT_MS,
+        idle_ms: config.PANEL_TIMEOUT_MS,
+    }
+}
+
+pub fn panel_client_config() -> http.ClientReactorConfig {
+    http.ClientReactorConfig.default()
+        .with_allow_http(true)
+        .with_allow_private_ips(true)
+        .with_max_idle_per_host(64u64)
+        .with_max_idle_total(128u64)
+}
+
+priv fn set_header_quiet(mut h: http.ClientHeaders, name: str, val: str) {
+    h.set(name, val) catch { _ => () }
+}
+
+pub fn panel_forward_subscription(cfg: config.Config, req: ForwardSubReq) -> ForwardSubResp needs { http.Client } fails { PanelError } {
+    let url = "${cfg.remnawave_url}${req.path}"
+    let hdrs_out = http.ClientHeaders.new()
+    if !req.user_agent.is_empty() {
+        set_header_quiet(mut hdrs_out, "User-Agent", req.user_agent)
+    }
+    if !req.accept.is_empty() {
+        set_header_quiet(mut hdrs_out, "Accept", req.accept)
+    }
+    if !req.client_ip.is_empty() {
+        set_header_quiet(mut hdrs_out, "x-remnawave-real-ip", req.client_ip)
+        set_header_quiet(mut hdrs_out, "X-Forwarded-For", req.client_ip)
+    }
+    set_header_quiet(mut hdrs_out, "X-Forwarded-Proto", "https")
+    for pair in req.hwid_headers {
+        set_header_quiet(mut hdrs_out, pair.0, pair.1)
+    }
+
+    let creq = http.ClientRequest {
+        method: req.method,
+        url: url,
+        headers: hdrs_out,
+        body: http.ClientBody.Empty,
+        timeout: panel_timeout(),
+        max_response_bytes: config.MAX_UPSTREAM_BODY,
+    }
+
+    let resp = http.Client.execute(creq) catch {
+        e => {
+            let desc = e.describe()
+            let is_to = netutil.contains_ascii_ci(desc, "timeout") || netutil.contains_ascii_ci(desc, "timed out")
+            fail PanelError { message: "panel subscription error: $desc", timed_out: is_to }
+        }
+    }
+
+    let content_type: str = ""
+    let routing_hdr: str = ""
+    let extra_b = std.bytes.Bytes.with_capacity(512u64)
+    for entry in resp.headers.entries() {
+        let name = entry.name
+        if netutil.ascii_eq_ignore_case(name, "content-length")
+            || netutil.ascii_eq_ignore_case(name, "content-encoding")
+            || netutil.ascii_eq_ignore_case(name, "transfer-encoding")
+            || netutil.ascii_eq_ignore_case(name, "connection") {
+            continue
+        }
+        let val = std.text.from_utf8_slice(entry.value.view_of()) catch { std.Malformed { .. } => "" }
+        if val.is_empty() {
+            continue
+        }
+        if netutil.ascii_eq_ignore_case(name, "routing") {
+            routing_hdr = val.clone()
+        }
+        if req.strip_happ && netutil.is_happ_only_header(name, val) {
+            continue
+        }
+        if netutil.ascii_eq_ignore_case(name, "content-type") {
+            content_type = val
+            continue
+        }
+        if http.is_valid_header(name, val) {
+            extra_b.push_str(name)
+            extra_b.push_str(": ")
+            extra_b.push_str(val)
+            extra_b.push_str("\r\n")
+        }
+    }
+    let extra_headers = extra_b.to_str() catch { std.Malformed { .. } => "" }
+    ForwardSubResp {
+        status: resp.status,
+        content_type: content_type,
+        extra_headers: extra_headers,
+        routing_header: routing_hdr,
+        body: resp.body,
+    }
+}
+
+pub fn panel_auth_get_status(cfg: config.Config, path: str, max_bytes: u64) -> (u16, Vec<u8>) needs { http.Client } fails { PanelError } {
+    let url = "${cfg.remnawave_url}${path}"
+    let creq = http.ClientRequest.get(url)
+        .with_timeout(panel_timeout())
+        .with_max_response_bytes(max_bytes)
+    if !cfg.remnawave_token.is_empty() {
+        creq = creq.with_bearer(cfg.remnawave_token) catch {
+            _ => fail PanelError { message: "invalid REMNAWAVE_TOKEN header" }
+        }
+    }
+    let resp = http.Client.execute(creq) catch {
+        e => {
+            let desc = e.describe()
+            let is_to = netutil.contains_ascii_ci(desc, "timeout") || netutil.contains_ascii_ci(desc, "timed out")
+            fail PanelError { message: "panel API error ($path): $desc", timed_out: is_to }
+        }
+    }
+    (resp.status, resp.body)
+}
+
+pub fn panel_auth_get(cfg: config.Config, path: str, max_bytes: u64) -> Vec<u8> needs { http.Client } fails { PanelError } {
+    let (status, body) = panel_auth_get_status(cfg, path, max_bytes)?
+    if status < 200u16 || status >= 300u16 {
+        fail PanelError { message: "panel API $path returned status $status" }
+    }
+    body
+}
+
+priv fn parse_json_i64(v: codec.JsonVal) -> Option<i64> {
+    match v {
+        .Num(s) => {
+            let n = std.num.parse_i64(s) catch { _ => return .None }
+            .Some(n)
+        },
+        .Str(s) => {
+            let n = std.num.parse_i64(s.trim()) catch { _ => return .None }
+            .Some(n)
+        },
+        _ => .None,
+    }
+}
+
+pub fn panel_fetch_user_details(cfg: config.Config, short_uuid: str) -> UserDetails needs { http.Client } fails { PanelError } {
+    let escaped = netutil.url_path_escape(short_uuid)
+    let raw = panel_auth_get(cfg, "/api/users/by-short-uuid/$escaped", 2_097_152u64)?
+    let doc = codec.json_parse(raw.view_of()) catch {
+        e => fail PanelError { message: "bad user JSON: ${e.message}" }
+    }
+    let .Obj(top) = doc else { fail PanelError { message: "user response not object" } }
+    let .Some(resp_v) = codec.json_obj_get(top.view_of(), "response") else {
+        fail PanelError { message: "missing response field" }
+    }
+    let .Obj(rf) = resp_v else { fail PanelError { message: "response field not object" } }
+    let uid: i64 = match codec.json_obj_get(rf.view_of(), "id") {
+        .Some(v) => parse_json_i64(v) ?? 0i64,
+        .None => 0i64,
+    }
+    let su = codec.json_obj_get_str(rf.view_of(), "shortUuid") ?? short_uuid.clone()
+    let st = codec.json_obj_get_str(rf.view_of(), "status") ?? ""
+    let ext = codec.json_obj_get_str(rf.view_of(), "externalSquadUuid") ?? ""
+    let squads: Vec<str> = []
+    if codec.json_obj_get(rf.view_of(), "activeInternalSquads") is .Some(sv) {
+        if sv is .Arr(sarr) {
+            for item in sarr {
+                if item is .Obj(sf) {
+                    if codec.json_obj_get_str(sf.view_of(), "uuid") is .Some(u) {
+                        if !u.is_empty() {
+                            squads.push(u)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    UserDetails {
+        id: uid,
+        short_uuid: su,
+        status: st,
+        external_squad_uuid: ext,
+        internal_squad_uuids: squads,
+        linked_ids: [],
+        blocked_hwids: [],
+        trust_code: "",
+        trust_level: 0i64,
+    }
+}
+
+pub fn is_hwid_blocked(blocked: [str], hwid: str) -> bool {
+    let needle = netutil.ascii_lower(hwid.trim())
+    if needle.is_empty() {
+        return false
+    }
+    for b in blocked {
+        if b == needle {
+            return true
+        }
+    }
+    false
+}
+
+pub fn parse_user_metadata_json(raw: [u8], user_id: i64) -> LinkedIds needs { std.sys.Random } {
+    let empty = LinkedIds { ids: [], blocked_hwids: [], trust_code: "", trust_level: 0i64 }
+    let doc = codec.json_parse(raw) catch { _ => return empty }
+    let .Obj(top) = doc else { return empty }
+    let .Some(resp_v) = codec.json_obj_get(top.view_of(), "response") else { return empty }
+    let .Obj(rf) = resp_v else { return empty }
+    let .Some(meta_v) = codec.json_obj_get(rf.view_of(), "metadata") else { return empty }
+    let .Obj(mf) = meta_v else { return empty }
+
+    let trust_code = codec.json_obj_get_str(mf.view_of(), "rwp_trust") ?? ""
+    let trust_level: i64 = match codec.json_obj_get(mf.view_of(), "rwp_trust_level") {
+        .Some(v) => parse_json_i64(v) ?? 0i64,
+        .None => 0i64,
+    }
+    if trust_code.is_empty() || trust_level < 0i64 {
+        trust_code = ""
+        trust_level = 0i64
+    }
+
+    let ids: Vec<i64> = []
+    if codec.json_obj_get(mf.view_of(), "linked_subs") is .Some(.Arr(ls_arr)) {
+        let seen: std.SecureMap<str, bool> = netutil.secure_map_new<bool>()
+        seen.insert("$user_id", true)
+        for item in ls_arr {
+            if ids.len() >= config.MAX_LINKED_SUBS {
+                break
+            }
+            if parse_json_i64(item) is .Some(cid) {
+                if cid > 0i64 {
+                    let k = "$cid"
+                    if seen.get_view(k).is_none() {
+                        seen.insert(move k, true)
+                        ids.push(cid)
+                    }
+                }
+            }
+        }
+    }
+
+    let blocked_hwids: Vec<str> = []
+    if codec.json_obj_get(mf.view_of(), "blocked_hwids") is .Some(.Arr(bh_arr)) {
+        let seen_h: std.SecureMap<str, bool> = netutil.secure_map_new<bool>()
+        for item in bh_arr {
+            if blocked_hwids.len() >= config.MAX_BLOCKED_HWIDS {
+                break
+            }
+            let raw_hwid = match item {
+                .Str(s) => s,
+                .Obj(obj) => codec.json_obj_get_str(obj.view_of(), "hwid") ?? "",
+                _ => "",
+            }
+            let norm = netutil.ascii_lower(raw_hwid.trim())
+            if !norm.is_empty() && seen_h.get_view(norm).is_none() {
+                seen_h.insert(norm.clone(), true)
+                blocked_hwids.push(norm)
+            }
+        }
+    }
+
+    LinkedIds { ids: ids, blocked_hwids: blocked_hwids, trust_code: trust_code, trust_level: trust_level }
+}
+
+pub fn panel_fetch_linked_ids(cfg: config.Config, user_id: i64) -> LinkedIds needs { http.Client, std.sys.Random } fails { PanelError } {
+    if user_id <= 0i64 {
+        return LinkedIds { ids: [], blocked_hwids: [], trust_code: "", trust_level: 0i64 }
+    }
+    let (status, raw) = panel_auth_get_status(cfg, "/api/metadata/user/$user_id", 1_048_576u64)?
+    if status == 404u16 {
+        return LinkedIds { ids: [], blocked_hwids: [], trust_code: "", trust_level: 0i64 }
+    }
+    if status < 200u16 || status >= 300u16 {
+        fail PanelError { message: "metadata API status=$status" }
+    }
+    parse_user_metadata_json(raw.view_of(), user_id)
+}
+
+pub fn panel_fetch_user_by_id(cfg: config.Config, user_id: i64) -> LinkedUserRef needs { http.Client } fails { PanelError } {
+    let raw = panel_auth_get(cfg, "/api/users/$user_id", 2_097_152u64)?
+    let doc = codec.json_parse(raw.view_of()) catch {
+        e => fail PanelError { message: "bad user-by-id JSON: ${e.message}" }
+    }
+    let .Obj(top) = doc else { fail PanelError { message: "user-by-id not object" } }
+    let .Some(resp_v) = codec.json_obj_get(top.view_of(), "response") else {
+        fail PanelError { message: "user-by-id missing response" }
+    }
+    let .Obj(rf) = resp_v else { fail PanelError { message: "user-by-id response not object" } }
+    let su = codec.json_obj_get_str(rf.view_of(), "shortUuid") ?? ""
+    let st = codec.json_obj_get_str(rf.view_of(), "status") ?? ""
+    LinkedUserRef {
+        id: user_id,
+        short_uuid: su,
+        status: st,
+    }
+}
+
+pub fn panel_fetch_host_template(cfg: config.Config, tag: str) -> HostTemplateInfo needs { http.Client } fails { PanelError } {
+    if tag.is_empty() {
+        return HostTemplateInfo { template: .None, remark: "" }
+    }
+    let raw = panel_auth_get(cfg, "/api/hosts", 4_194_304u64)?
+    let doc = codec.json_parse(raw.view_of()) catch {
+        e => fail PanelError { message: "bad hosts JSON: ${e.message}" }
+    }
+    let .Obj(top) = doc else { fail PanelError { message: "hosts response not object" } }
+    let .Some(resp_v) = codec.json_obj_get(top.view_of(), "response") else {
+        return HostTemplateInfo { template: .None, remark: "" }
+    }
+    let .Arr(hosts) = resp_v else { return HostTemplateInfo { template: .None, remark: "" } }
+
+    let matched_tpl_uuid: str = ""
+    let matched_remark: str = ""
+    let inline_tpl_str: str = ""
+    for h in hosts {
+        if h is .Obj(hf) {
+            let has_tag = false
+            if codec.json_obj_get_str(hf.view_of(), "tag") is .Some(ht) {
+                if netutil.ascii_eq_ignore_case(ht, tag) {
+                    has_tag = true
+                }
+            }
+            if !has_tag {
+                if codec.json_obj_get_str(hf.view_of(), "remark") is .Some(hr) {
+                    if netutil.ascii_eq_ignore_case(hr, tag) {
+                        has_tag = true
+                    }
+                }
+            }
+            if !has_tag {
+                if codec.json_obj_get(hf.view_of(), "tags") is .Some(tv) {
+                    if tv is .Arr(tarr) {
+                        for titem in tarr {
+                            if titem is .Str(ts) && netutil.ascii_eq_ignore_case(ts, tag) {
+                                has_tag = true
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+            if has_tag {
+                matched_remark = codec.json_obj_get_str(hf.view_of(), "remark") ?? ""
+                matched_tpl_uuid = codec.json_obj_get_str(hf.view_of(), "xrayJsonTemplateUuid") ?? ""
+                inline_tpl_str = codec.json_obj_get_str(hf.view_of(), "xrayJsonTemplate") ?? ""
+                break
+            }
+        }
+    }
+    if !inline_tpl_str.is_empty() {
+        let parsed = codec.json_parse(std.bytes.of_str(inline_tpl_str).view_of()) catch { _ => codec.JsonVal.Null }
+        if parsed is .Obj(_) {
+            return HostTemplateInfo { template: .Some(parsed), remark: matched_remark }
+        }
+    }
+    if matched_tpl_uuid.is_empty() {
+        return HostTemplateInfo { template: .None, remark: matched_remark }
+    }
+
+    let tpl_raw = panel_auth_get(cfg, "/api/subscription-templates/${netutil.url_path_escape(matched_tpl_uuid)}", 4_194_304u64)?
+    let tpl_doc = codec.json_parse(tpl_raw.view_of()) catch {
+        e => fail PanelError { message: "bad template JSON: ${e.message}" }
+    }
+    let .Obj(ttop) = tpl_doc else { return HostTemplateInfo { template: .None, remark: matched_remark } }
+    let .Some(tresp) = codec.json_obj_get(ttop.view_of(), "response") else {
+        return HostTemplateInfo { template: .None, remark: matched_remark }
+    }
+    let .Obj(trf) = tresp else { return HostTemplateInfo { template: .None, remark: matched_remark } }
+    let tpl_val: Option<codec.JsonVal> = if codec.json_obj_get(trf.view_of(), "templateJson") is .Some(tj) {
+        if tj is .Obj(_) { .Some(tj.to_owned()) } else { .None }
+    } else {
+        .None
+    }
+    HostTemplateInfo {
+        template: tpl_val,
+        remark: matched_remark,
+    }
+}
+
+pub fn panel_fetch_sub_info(cfg: config.Config, short_uuid: str) -> Vec<u8> needs { http.Client } fails { PanelError } {
+    let escaped = netutil.url_path_escape(short_uuid)
+    let url = "${cfg.remnawave_url}/api/sub/$escaped/info"
+    let creq = http.ClientRequest.get(url)
+        .with_timeout(panel_timeout())
+        .with_max_response_bytes(2_097_152u64)
+    if !cfg.remnawave_token.is_empty() {
+        creq = creq.with_bearer(cfg.remnawave_token) catch {
+            _ => fail PanelError { message: "invalid REMNAWAVE_TOKEN" }
+        }
+    }
+    let resp = http.Client.execute(creq) catch {
+        e => {
+            let desc = e.describe()
+            let is_to = netutil.contains_ascii_ci(desc, "timeout") || netutil.contains_ascii_ci(desc, "timed out")
+            fail PanelError { message: "sub info error: $desc", timed_out: is_to }
+        }
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail PanelError { message: "sub info returned status ${resp.status}" }
+    }
+    resp.body
+}
+
+pub fn PanelCache.forward_subscription(
+    pc: PanelCache,
+    cfg: config.Config,
+    req: ForwardSubReq,
+    now_ns: u64,
+) -> ForwardSubResp needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { PanelError } {
+    if pc.pool.forward_subscription(req, now_ns)? is .Some(resp) {
+        return resp
+    }
+    panel_forward_subscription(cfg, req)?
+}
+
+pub fn PanelCache.fetch_sub_info(
+    pc: PanelCache,
+    cfg: config.Config,
+    short_uuid: str,
+    now_ns: u64,
+) -> Vec<u8> needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { PanelError } {
+    let escaped = netutil.url_path_escape(short_uuid)
+    let path = "/api/sub/$escaped/info"
+    if pc.pool.auth_get(cfg.remnawave_token, path, 2_097_152u64, now_ns)? is .Some((status, body)) {
+        if status < 200u16 || status >= 300u16 {
+            fail PanelError { message: "sub info returned status $status" }
+        }
+        return body
+    }
+    panel_fetch_sub_info(cfg, short_uuid)?
+}
+
+pub fn panel_fetch_subpage_config(cfg: config.Config, config_uuid: str) -> Vec<u8> needs { http.Client } fails { PanelError } {
+    let escaped = netutil.url_path_escape(config_uuid)
+    panel_auth_get(cfg, "/api/subscription-page-configs/$escaped", 2_097_152u64)?
+}
+
+pub fn PanelCache.check_user_access(
+    pc: PanelCache,
+    short_uuid: str,
+    needed_squads: [str],
+    need_trust: bool,
+    now_ns: u64,
+) -> UserAccessInfo needs { http.Client, std.sys.Random } {
+    let empty = UserAccessInfo { matched_squads: [], trust_code: "", trust_level: 0i64, linked_ids: .None }
+    let cfg_sh = pc.cfg.share()
+    let su_c = short_uuid.clone()
+    let res = pc.users.get(short_uuid.clone(), now_ns, { _k =>
+        std.sync.Shared.with(cfg_sh) { c =>
+            let u = panel_fetch_user_details(c, su_c.clone()) catch {
+                e => return std.Result.Err(e)
+            }
+            if u.id > 0i64 {
+                let meta = panel_fetch_linked_ids(c, u.id) catch {
+                    _ => LinkedIds { ids: [], blocked_hwids: [], trust_code: "", trust_level: 0i64 }
+                }
+                u.linked_ids = meta.ids
+                u.blocked_hwids = meta.blocked_hwids
+                u.trust_code = meta.trust_code
+                u.trust_level = meta.trust_level
+            }
+            std.Result.Ok(u)
+        }
+    }) catch {
+        _ => {
+            std.sync.Shared.release(move cfg_sh)
+            return empty
+        }
+    }
+    std.sync.Shared.release(move cfg_sh)
+    match res {
+        std.Result.Ok(sh) => {
+            let info = std.sync.Shared.with(sh) { u =>
+                let matched: Vec<str> = []
+                if needed_squads.len > 0u64 {
+                    for want in needed_squads {
+                        for have in u.internal_squad_uuids {
+                            if have == want {
+                                matched.push(want.clone())
+                                break
+                            }
+                        }
+                    }
+                }
+                let linked_opt: Option<Vec<i64>> = if u.linked_ids.len() > 0u64 {
+                    .Some(u.linked_ids.clone())
+                } else {
+                    .None
+                }
+                let tc = if need_trust { u.trust_code.clone() } else { "" }
+                let tl = if need_trust { u.trust_level } else { 0i64 }
+                UserAccessInfo {
+                    matched_squads: matched,
+                    trust_code: tc,
+                    trust_level: tl,
+                    linked_ids: linked_opt,
+                }
+            }
+            std.sync.Shared.release(move sh)
+            info
+        },
+        std.Result.Err(_) => empty,
+    }
+}
+
+pub fn PanelCache.is_user_hwid_blocked(
+    pc: PanelCache,
+    short_uuid: str,
+    hwid: str,
+    now_ns: u64,
+) -> bool needs { http.Client, std.sys.Random } {
+    if hwid.trim().is_empty() {
+        return false
+    }
+    let cfg_sh = pc.cfg.share()
+    let su_c = short_uuid.clone()
+    let res = pc.users.get(short_uuid.clone(), now_ns, { _k =>
+        std.sync.Shared.with(cfg_sh) { c =>
+            let u = panel_fetch_user_details(c, su_c.clone()) catch {
+                e => return std.Result.Err(e)
+            }
+            if u.id > 0i64 {
+                let meta = panel_fetch_linked_ids(c, u.id) catch {
+                    _ => LinkedIds { ids: [], blocked_hwids: [], trust_code: "", trust_level: 0i64 }
+                }
+                u.linked_ids = meta.ids
+                u.blocked_hwids = meta.blocked_hwids
+                u.trust_code = meta.trust_code
+                u.trust_level = meta.trust_level
+            }
+            std.Result.Ok(u)
+        }
+    }) catch {
+        _ => {
+            std.sync.Shared.release(move cfg_sh)
+            return false
+        }
+    }
+    std.sync.Shared.release(move cfg_sh)
+    match res {
+        std.Result.Ok(sh) => {
+            let blocked = std.sync.Shared.with(sh) { u =>
+                is_hwid_blocked(u.blocked_hwids.view_of(), hwid)
+            }
+            std.sync.Shared.release(move sh)
+            blocked
+        },
+        std.Result.Err(_) => false,
+    }
+}
+
+pub fn PanelCache.get_user_details(pc: PanelCache, _cfg: config.Config, short_uuid: str, now_ns: u64) -> Option<UserDetails> needs { http.Client, std.sys.Random } {
+    let cfg_sh = pc.cfg.share()
+    let su_c = short_uuid.clone()
+    let res = pc.users.get(short_uuid.clone(), now_ns, { _k =>
+        std.sync.Shared.with(cfg_sh) { c =>
+            let u = panel_fetch_user_details(c, su_c.clone()) catch {
+                e => return std.Result.Err(e)
+            }
+            if u.id > 0i64 {
+                let meta = panel_fetch_linked_ids(c, u.id) catch {
+                    _ => LinkedIds { ids: [], blocked_hwids: [], trust_code: "", trust_level: 0i64 }
+                }
+                u.linked_ids = meta.ids
+                u.blocked_hwids = meta.blocked_hwids
+                u.trust_code = meta.trust_code
+                u.trust_level = meta.trust_level
+            }
+            std.Result.Ok(u)
+        }
+    }) catch {
+        _ => {
+            std.sync.Shared.release(move cfg_sh)
+            return .None
+        }
+    }
+    std.sync.Shared.release(move cfg_sh)
+    match res {
+        std.Result.Ok(sh) => {
+            let out = std.sync.Shared.with(sh) { u => u.clone() }
+            std.sync.Shared.release(move sh)
+            .Some(out)
+        },
+        std.Result.Err(_) => .None,
+    }
+}
+
+pub fn PanelCache.get_linked_ids(pc: PanelCache, _cfg: config.Config, user_id: i64, now_ns: u64) -> Vec<i64> needs { http.Client, std.sys.Random } {
+    if user_id <= 0i64 {
+        return []
+    }
+    let cfg_sh = pc.cfg.share()
+    let key = "$user_id"
+    let res = pc.linked_ids.get(key, now_ns, { _k =>
+        std.sync.Shared.with(cfg_sh) { c =>
+            let l = panel_fetch_linked_ids(c, user_id) catch {
+                e => return std.Result.Err(e)
+            }
+            std.Result.Ok(l)
+        }
+    }) catch {
+        _ => {
+            std.sync.Shared.release(move cfg_sh)
+            return []
+        }
+    }
+    std.sync.Shared.release(move cfg_sh)
+    match res {
+        std.Result.Ok(sh) => {
+            let out = std.sync.Shared.with(sh) { l => l.ids.clone() }
+            std.sync.Shared.release(move sh)
+            out
+        },
+        std.Result.Err(_) => [],
+    }
+}
+
+pub fn PanelCache.get_user_by_id(pc: PanelCache, _cfg: config.Config, user_id: i64, now_ns: u64) -> Option<LinkedUserRef> needs { http.Client } {
+    if user_id <= 0i64 {
+        return .None
+    }
+    let cfg_sh = pc.cfg.share()
+    let key = "$user_id"
+    let res = pc.users_by_id.get(key, now_ns, { _k =>
+        std.sync.Shared.with(cfg_sh) { c =>
+            let u = panel_fetch_user_by_id(c, user_id) catch {
+                e => return std.Result.Err(e)
+            }
+            std.Result.Ok(u)
+        }
+    }) catch {
+        _ => {
+            std.sync.Shared.release(move cfg_sh)
+            return .None
+        }
+    }
+    std.sync.Shared.release(move cfg_sh)
+    match res {
+        std.Result.Ok(sh) => {
+            let out = std.sync.Shared.with(sh) { u => u.clone() }
+            std.sync.Shared.release(move sh)
+            .Some(out)
+        },
+        std.Result.Err(_) => .None,
+    }
+}
+
+pub fn PanelCache.get_host_template(pc: PanelCache, _cfg: config.Config, tag: str, now_ns: u64) -> HostTemplateInfo needs { http.Client } {
+    if tag.is_empty() {
+        return HostTemplateInfo { template: .None, remark: "" }
+    }
+    let cfg_sh = pc.cfg.share()
+    let t_c = tag.clone()
+    let res = pc.host_templates.get(tag.clone(), now_ns, { _k =>
+        std.sync.Shared.with(cfg_sh) { c =>
+            let h = panel_fetch_host_template(c, t_c.clone()) catch {
+                e => return std.Result.Err(e)
+            }
+            std.Result.Ok(h)
+        }
+    }) catch {
+        _ => {
+            std.sync.Shared.release(move cfg_sh)
+            return HostTemplateInfo { template: .None, remark: "" }
+        }
+    }
+    std.sync.Shared.release(move cfg_sh)
+    match res {
+        std.Result.Ok(sh) => {
+            let out = std.sync.Shared.with(sh) { h => h.clone() }
+            std.sync.Shared.release(move sh)
+            out
+        },
+        std.Result.Err(_) => HostTemplateInfo { template: .None, remark: "" },
+    }
+}
+
+pub fn PanelCache.get_subpage_config(pc: PanelCache, _cfg: config.Config, config_uuid: str, now_ns: u64) -> Option<ParsedSubpageConfig> needs { http.Client } {
+    if config_uuid.is_empty() {
+        return .None
+    }
+    let cfg_sh = pc.cfg.share()
+    let u_c = config_uuid.clone()
+    let res = pc.subpage_configs.get(config_uuid.clone(), now_ns, { _k =>
+        std.sync.Shared.with(cfg_sh) { c =>
+            let b = panel_fetch_subpage_config(c, u_c.clone()) catch {
+                e => return std.Result.Err(e)
+            }
+            std.Result.Ok(parse_subpage_config_templates(b.view_of()))
+        }
+    }) catch {
+        _ => {
+            std.sync.Shared.release(move cfg_sh)
+            return .None
+        }
+    }
+    std.sync.Shared.release(move cfg_sh)
+    match res {
+        std.Result.Ok(sh) => {
+            let out = std.sync.Shared.with(sh) { c => c.clone() }
+            std.sync.Shared.release(move sh)
+            .Some(out)
+        },
+        std.Result.Err(_) => .None,
+    }
+}

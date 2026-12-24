@@ -1,0 +1,256 @@
+namespace subscription;
+
+pub const SUB_CACHE_SHARDS: u64 = 16u64
+pub const SUB_CACHE_GZIP_LEVEL: u8 = 6u8
+pub const SUB_CACHE_ENTRY_OVERHEAD: u64 = 256u64
+
+pub struct CachedSubEntry {
+    pub content_type: str,
+    pub headers: str,
+    pub gzip_body: Vec<u8>,
+    pub raw_len: u64,
+    pub fetched_ns: u64,
+}
+
+pub enum SubCacheLookup {
+    Miss,
+    Fresh(CachedSubEntry),
+    Stale(CachedSubEntry),
+}
+
+pub struct SubCache {
+    pub enabled: bool,
+    pub soft_ttl_ns: u64,
+    pub breaker_ns: u64,
+    pub shards: cache.ShardedCache<str, CachedSubEntry>,
+    pub breaker_until_ns: std.sync.Mutex<u64>,
+}
+
+pub fn SubCache.new(cfg: config.Config) -> SubCache fails { config.ConfigError } {
+    let enabled = cfg.sub_cache_max_bytes > 0u64
+    let cache_cfg = if enabled {
+        let tti_ns = if cfg.sub_cache_stale_tti_secs > 0u64 {
+            cfg.sub_cache_stale_tti_secs * 1_000_000_000u64
+        } else {
+            86_400_000_000_000u64
+        }
+        cache.Config {
+            max_entries: 0u64,
+            max_weight: cfg.sub_cache_max_bytes,
+            ttl_ns: 0u64,
+            tti_ns: tti_ns,
+            policy: cache.Policy.TinyLfu,
+        }
+    } else {
+        cache.Config {
+            max_entries: 1u64,
+            max_weight: 0u64,
+            ttl_ns: 0u64,
+            tti_ns: 0u64,
+            policy: cache.Policy.Lru,
+        }
+    }
+    let shard_count: u64 = if enabled && cfg.sub_cache_max_bytes >= SUB_CACHE_SHARDS { SUB_CACHE_SHARDS } else { 1u64 }
+    let shards = cache.ShardedCache.new<str, CachedSubEntry>(cache_cfg, shard_count) catch {
+        _ => fail config.ConfigError { message: "failed to initialize subscription cache" }
+    }
+    SubCache {
+        enabled: enabled,
+        soft_ttl_ns: cfg.sub_cache_ttl_secs * 1_000_000_000u64,
+        breaker_ns: cfg.sub_cache_breaker_secs * 1_000_000_000u64,
+        shards: shards,
+        breaker_until_ns: std.sync.Mutex.new(0u64),
+    }
+}
+
+pub fn SubCache.close(move sc: SubCache) {
+    cache.ShardedCache.close(move sc.shards)
+    let _ = std.sync.Mutex.into_inner(move sc.breaker_until_ns)
+}
+
+pub fn normalize_client_class(user_agent: str, accept: str) -> str {
+    let ua = netutil.ascii_lower(user_agent)
+    if ua.contains("happ") { return "happ" }
+    if ua.contains("incy") { return "incy" }
+    if ua.contains("rwp-app") { return "rwp-app" }
+    if ua.contains("prizrak") { return "prizrak" }
+    if ua.contains("mihomo")
+        || ua.contains("flclash")
+        || ua.contains("clash")
+        || ua.contains("stash")
+        || ua.contains("koala") {
+        return "mihomo"
+    }
+    if ua.contains("sing-box")
+        || ua.contains("sfi")
+        || ua.contains("sfa")
+        || ua.contains("hiddify")
+        || ua.contains("nekobox")
+        || ua.contains("nekoray")
+        || ua.contains("karing") {
+        return "singbox"
+    }
+    if ua.contains("shadowrocket") { return "shadowrocket" }
+    if ua.contains("v2ray")
+        || ua.contains("xray")
+        || ua.contains("streisand")
+        || ua.contains("v2box")
+        || ua.contains("foxray")
+        || ua.contains("foxy")
+        || ua.contains("loon")
+        || ua.contains("quantumult")
+        || ua.contains("surge") {
+        return "v2ray"
+    }
+    let raw = "${ua}|${netutil.ascii_lower(accept)}"
+    let h = std.hash.xxh64(std.bytes.of_str(raw).view_of(), 0u64)
+    "other:${h}"
+}
+
+pub fn build_sub_cache_key(
+    short_uuid: str,
+    force_xray_json: bool,
+    user_agent: str,
+    accept: str,
+    hwid_headers: [(str, str)],
+) -> str {
+    let client_cls = normalize_client_class(user_agent, accept)
+    let mode_tag = if force_xray_json { "xj" } else { "sub" }
+    let hwid_tag = "-"
+    for pair in hwid_headers {
+        if netutil.ascii_eq_ignore_case(pair.0, "x-hwid") && !pair.1.is_empty() {
+            let h = std.hash.xxh64(std.bytes.of_str(pair.1).view_of(), 0u64)
+            hwid_tag = "${h}"
+            break
+        }
+    }
+    "${short_uuid}|${mode_tag}|${client_cls}|${hwid_tag}"
+}
+
+pub fn client_accepts_gzip(accept_encoding: str) -> bool {
+    netutil.contains_ascii_ci(accept_encoding, "gzip")
+}
+
+pub fn SubCache.lookup(sc: SubCache, key: str, now_ns: u64) -> SubCacheLookup {
+    if !sc.enabled {
+        return SubCacheLookup.Miss
+    }
+    let entry_opt = std.sync.Mutex.with(sc.shards.shard_for_str(key)) { mut shard =>
+        shard.get_at(key.clone(), now_ns)
+    }
+    let .Some(entry) = entry_opt else {
+        return SubCacheLookup.Miss
+    }
+    let is_fresh = sc.soft_ttl_ns > 0u64
+        && now_ns >= entry.fetched_ns
+        && (now_ns - entry.fetched_ns) < sc.soft_ttl_ns
+    if is_fresh {
+        return SubCacheLookup.Fresh(entry)
+    }
+    SubCacheLookup.Stale(entry)
+}
+
+pub fn SubCache.put(
+    sc: SubCache,
+    key: str,
+    content_type: str,
+    headers: str,
+    raw_body: [u8],
+    now_ns: u64,
+) {
+    if !sc.enabled {
+        return ()
+    }
+    let gzip_body = std.compress.gzip.compress_level(raw_body, SUB_CACHE_GZIP_LEVEL)
+    let weight = key.len() + content_type.len() + headers.len() + gzip_body.len() + SUB_CACHE_ENTRY_OVERHEAD
+    let entry = CachedSubEntry {
+        content_type: content_type.clone(),
+        headers: headers.clone(),
+        gzip_body: gzip_body,
+        raw_len: raw_body.len,
+        fetched_ns: now_ns,
+    }
+    let _ = std.sync.Mutex.with(sc.shards.shard_for_str(key)) { mut shard =>
+        shard.put_weighted_at(key.clone(), move entry, weight, now_ns)
+    }
+}
+
+pub fn SubCache.remove(sc: SubCache, key: str, now_ns: u64) {
+    if !sc.enabled {
+        return ()
+    }
+    let _ = std.sync.Mutex.with(sc.shards.shard_for_str(key)) { mut shard =>
+        shard.remove_at(key.clone(), now_ns)
+    }
+}
+
+pub fn SubCache.is_breaker_open(sc: SubCache, now_ns: u64) -> bool {
+    if !sc.enabled || sc.breaker_ns == 0u64 {
+        return false
+    }
+    std.sync.Mutex.with(sc.breaker_until_ns) { until_ns =>
+        now_ns < until_ns
+    }
+}
+
+pub fn SubCache.trip_breaker(sc: SubCache, now_ns: u64) {
+    if !sc.enabled || sc.breaker_ns == 0u64 {
+        return ()
+    }
+    let target = now_ns + sc.breaker_ns
+    std.sync.Mutex.with(sc.breaker_until_ns) { mut until_ns =>
+        if target > until_ns {
+            until_ns = target
+        }
+    }
+}
+
+pub fn SubCache.reset_breaker(sc: SubCache) {
+    if !sc.enabled {
+        return ()
+    }
+    std.sync.Mutex.with(sc.breaker_until_ns) { mut until_ns =>
+        until_ns = 0u64
+    }
+}
+
+pub fn build_cached_response(
+    move entry: CachedSubEntry,
+    is_head: bool,
+    accept_gzip: bool,
+    cache_state: str,
+) -> http.Response {
+    if is_head {
+        let hdrs = "${entry.headers}X-Pulse-Cache: ${cache_state}\r\n"
+        return http.Response {
+            status: 200u16,
+            content_type: entry.content_type,
+            headers: hdrs,
+            body: http.Body.Bytes([]),
+        }
+    }
+    if accept_gzip {
+        let hdrs = "${entry.headers}Content-Encoding: gzip\r\nVary: Accept-Encoding\r\nX-Pulse-Cache: ${cache_state}\r\n"
+        return http.Response {
+            status: 200u16,
+            content_type: entry.content_type,
+            headers: hdrs,
+            body: http.Body.Bytes(entry.gzip_body),
+        }
+    }
+    let plain = std.compress.gzip.decompress(entry.gzip_body.view_of(), config.MAX_UPSTREAM_BODY) catch {
+        _ => return http.Response {
+            status: 500u16,
+            content_type: "text/plain; charset=utf-8",
+            headers: "",
+            body: http.Body.Text("cache decompression error"),
+        }
+    }
+    let hdrs = "${entry.headers}Vary: Accept-Encoding\r\nX-Pulse-Cache: ${cache_state}\r\n"
+    http.Response {
+        status: 200u16,
+        content_type: entry.content_type,
+        headers: hdrs,
+        body: http.Body.Bytes(plain),
+    }
+}

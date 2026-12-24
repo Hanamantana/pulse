@@ -1,0 +1,610 @@
+namespace georoute;
+
+pub const MAX_GEO_RULES_PER_ARRAY: u64 = 200_000u64
+
+@derive(std.Eq, std.Show)
+pub struct GeoError {
+    pub message: str,
+}
+
+pub struct GeoUrls {
+    pub geosite_url: str,
+    pub geoip_url: str,
+}
+
+@derive(Copy)
+pub struct GeoSpan {
+    pub start: u64,
+    pub end: u64,
+}
+
+pub struct GeoDatFile {
+    pub raw: Vec<u8>,
+    pub spans: std.SecureMap<str, GeoSpan>,
+    pub is_site: bool,
+}
+
+pub struct GeoStore {
+    pub files: cache.Loading<str, GeoDatFile, GeoError>,
+    pub cats: std.sync.Mutex<cache.Lru<str, Vec<str>>>,
+}
+
+pub fn GeoStore.new() -> GeoStore fails { GeoError } {
+    let fcfg = cache.Loading.Config {
+        max_entries: 8u64,
+        max_weight: 268_435_456u64,
+        policy: cache.Policy.Lru,
+        ttl_ns: 3_600_000_000_000u64,
+        stale_ns: 86_400_000_000_000u64,
+        retry_ns: 60_000_000_000u64,
+        refresh_queue: 16u64,
+    }
+    let files = cache.Loading.new<str, GeoDatFile, GeoError>(fcfg) catch {
+        _ => fail GeoError { message: "failed to init geo file cache" }
+    }
+    let lru = cache.Lru.new<str, Vec<str>>(512u64) catch {
+        _ => {
+            files.close()
+            cache.Loading.release(move files)
+            fail GeoError { message: "failed to init geo category cache" }
+        }
+    }
+    GeoStore {
+        files: files,
+        cats: std.sync.Mutex.new(lru),
+    }
+}
+
+pub fn GeoStore.close(move store: GeoStore) {
+    store.files.close()
+    cache.Loading.release(move store.files)
+    let _ = std.sync.Mutex.into_inner(move store.cats)
+}
+
+priv fn proto_dat_opts() -> proto.Options {
+    proto.Options {
+        max_message_bytes: config.MAX_DAT_BODY,
+        max_depth: 16u64,
+        max_fields: 10_000_000u64,
+        max_unknown_bytes: 0u64,
+        discard_unknown: true,
+    }
+}
+
+priv fn scan_entry_code(raw: [u8], opts: proto.Options) -> str fails { proto.Error } {
+    let r = proto.Reader.new(raw, opts)?
+    while (r.next(raw)?) is .Some(f) {
+        if f.number() == 1u32 {
+            return netutil.ascii_lower(r.string(raw, f)?)
+        }
+    }
+    ""
+}
+
+pub fn index_geo_dat(move raw: Vec<u8>, is_site: bool) -> GeoDatFile needs { std.sys.Random } fails { GeoError } {
+    let opts = proto_dat_opts()
+    let spans: std.SecureMap<str, GeoSpan> = netutil.secure_map_new<GeoSpan>()
+    let r = proto.Reader.new(raw.view_of(), opts) catch {
+        _ => fail GeoError { message: "invalid protobuf dat header" }
+    }
+    loop {
+        let mf = r.next(raw.view_of()) catch {
+            _ => fail GeoError { message: "malformed protobuf dat entry" }
+        }
+        let .Some(f) = mf else { break }
+        if f.number() == 1u32 {
+            let payload = f.payload(raw.view_of())
+            let code = scan_entry_code(payload, opts) catch {
+                _ => continue
+            }
+            if !code.is_empty() {
+                let pend = f.end()
+                let pstart = pend - payload.len
+                spans.insert(move code, GeoSpan { start: pstart, end: pend })
+            }
+        }
+    }
+    GeoDatFile {
+        raw: raw,
+        spans: spans,
+        is_site: is_site,
+    }
+}
+
+priv fn decode_attr_key(raw: [u8], opts: proto.Options) -> str fails { proto.Error } {
+    let r = proto.Reader.new(raw, opts)?
+    while (r.next(raw)?) is .Some(f) {
+        if f.number() == 1u32 {
+            return netutil.ascii_lower(r.string(raw, f)?)
+        }
+    }
+    ""
+}
+
+priv fn decode_domain_with_filter(raw: [u8], opts: proto.Options, attr_filter: str, negate: bool) -> Option<str> fails { proto.Error } {
+    let r = proto.Reader.new(raw, opts)?
+    let dtype: i32 = 0i32
+    let val: str = ""
+    let has_attr = false
+    let need_attr = !attr_filter.is_empty()
+    while (r.next(raw)?) is .Some(f) {
+        if f.number() == 1u32 {
+            dtype = r.enum_i32(raw, f)?
+        } else if f.number() == 2u32 {
+            val = r.string(raw, f)?
+        } else if f.number() == 3u32 && need_attr {
+            let ak = decode_attr_key(f.payload(raw), opts) catch { _ => "" }
+            if ak == attr_filter {
+                has_attr = true
+            }
+        }
+    }
+    if val.is_empty() {
+        return .None
+    }
+    if need_attr {
+        if negate {
+            if has_attr {
+                return .None
+            }
+        } else {
+            if !has_attr {
+                return .None
+            }
+        }
+    }
+    if dtype == 1i32 {
+        return .Some("regexp:$val")
+    }
+    if dtype == 2i32 {
+        return .Some("domain:$val")
+    }
+    if dtype == 3i32 {
+        return .Some("full:$val")
+    }
+    .Some(val)
+}
+
+priv fn format_geo_cidr(ip: [u8], prefix: u32) -> str {
+    let b = std.bytes.Bytes.with_capacity(48u64)
+    if ip.len == 4u64 {
+        b.push_u64(ip[0u64].to_u64())
+        b.push_byte('.')
+        b.push_u64(ip[1u64].to_u64())
+        b.push_byte('.')
+        b.push_u64(ip[2u64].to_u64())
+        b.push_byte('.')
+        b.push_u64(ip[3u64].to_u64())
+        b.push_byte('/')
+        b.push_u64(prefix.to_u64())
+        return b.to_str() catch { std.Malformed { .. } => "" }
+    }
+    if ip.len == 16u64 {
+        for i in 0u64..8u64 {
+            if i > 0u64 {
+                b.push_byte(':')
+            }
+            let hi = ip[i * 2u64].to_u64()
+            let lo = ip[i * 2u64 + 1u64].to_u64()
+            let word = (hi << 8u64) | lo
+            b.push_hex(word, 1u64, std.enc.Case.Lower)
+        }
+        b.push_byte('/')
+        b.push_u64(prefix.to_u64())
+        return b.to_str() catch { std.Malformed { .. } => "" }
+    }
+    ""
+}
+
+priv fn decode_cidr_entry(raw: [u8], opts: proto.Options) -> str fails { proto.Error } {
+    let r = proto.Reader.new(raw, opts)?
+    let ip: [u8] = []
+    let has_ip = false
+    let prefix: u32 = 0u32
+    while (r.next(raw)?) is .Some(f) {
+        if f.number() == 1u32 {
+            ip = f.payload(raw)
+            has_ip = true
+        } else if f.number() == 2u32 {
+            prefix = r.uint32(raw, f)?
+        }
+    }
+    if !has_ip {
+        return ""
+    }
+    format_geo_cidr(ip, prefix)
+}
+
+pub fn decode_geosite_category(file: GeoDatFile, cat_spec: str) -> Option<Vec<str>> {
+    let lower = netutil.ascii_lower(cat_spec.trim())
+    if lower.is_empty() {
+        return .None
+    }
+    let cat = lower.clone()
+    let attr = ""
+    let negate = false
+    let at_opt: Option<u64> = try { .Some(lower.find("@")?) } catch { std.NotFound { .. } => .None }
+    if at_opt is .Some(at_idx) {
+        let bs = std.bytes.of_str(lower)
+        cat = std.text.from_utf8_slice(bs.view_of()[0u64..at_idx]) catch { std.Malformed { .. } => return .None }
+        let rest = std.text.from_utf8_slice(bs.view_of()[at_idx + 1u64..bs.len()]) catch { std.Malformed { .. } => "" }
+        if rest.starts_with("!") {
+            negate = true
+            let rbs = std.bytes.of_str(rest)
+            attr = std.text.from_utf8_slice(rbs.view_of()[1u64..rbs.len()]) catch { std.Malformed { .. } => "" }
+        } else {
+            attr = rest
+        }
+    }
+
+    let .Some(sp) = file.spans.get_view(cat) else { return .None }
+    if sp.end > file.raw.len() || sp.start > sp.end {
+        return .None
+    }
+    let slice = file.raw.view_of()[sp.start..sp.end]
+    let opts = proto_dat_opts()
+    let r = proto.Reader.new(slice, opts) catch { _ => return .None }
+    let out: Vec<str> = []
+    loop {
+        let mf = r.next(slice) catch { _ => break }
+        let .Some(f) = mf else { break }
+        if f.number() == 2u32 {
+            let md = decode_domain_with_filter(f.payload(slice), opts, attr, negate) catch { _ => .None }
+            if md is .Some(d) {
+                out.push(move d)
+                if out.len() >= MAX_GEO_RULES_PER_ARRAY {
+                    break
+                }
+            }
+        }
+    }
+    .Some(out)
+}
+
+pub fn decode_geoip_category(file: GeoDatFile, cat_spec: str) -> Option<Vec<str>> {
+    let cat = netutil.ascii_lower(cat_spec.trim())
+    if cat.is_empty() {
+        return .None
+    }
+    let .Some(sp) = file.spans.get_view(cat) else { return .None }
+    if sp.end > file.raw.len() || sp.start > sp.end {
+        return .None
+    }
+    let slice = file.raw.view_of()[sp.start..sp.end]
+    let opts = proto_dat_opts()
+    let r = proto.Reader.new(slice, opts) catch { _ => return .None }
+    let out: Vec<str> = []
+    loop {
+        let mf = r.next(slice) catch { _ => break }
+        let .Some(f) = mf else { break }
+        if f.number() == 2u32 {
+            let c = decode_cidr_entry(f.payload(slice), opts) catch { _ => "" }
+            if !c.is_empty() {
+                out.push(move c)
+                if out.len() >= MAX_GEO_RULES_PER_ARRAY {
+                    break
+                }
+            }
+        }
+    }
+    .Some(out)
+}
+
+priv fn decode_b64_flexible(raw_b64: str) -> Option<Vec<u8>> {
+    let s = raw_b64.trim()
+    if s.is_empty() {
+        return .None
+    }
+    let bs = std.bytes.of_str(s)
+    let end = bs.len()
+    for i in 0u64..bs.len() {
+        let c = bs[i]
+        if c == '?' || c == '#' || c == ' ' || c == '\r' || c == '\n' {
+            end = i
+            break
+        }
+    }
+    let trimmed = std.text.from_utf8_slice(bs.view_of()[0u64..end]) catch { std.Malformed { .. } => return .None }
+    if trimmed.is_empty() {
+        return .None
+    }
+    let has_url = trimmed.contains("-") || trimmed.contains("_")
+    let has_pad = trimmed.ends_with("=")
+    let tbs = std.bytes.of_str(trimmed)
+    if has_url {
+        let v1 = std.enc.base64_decode_vec(tbs.view_of(), if has_pad { std.enc.Base64.Url } else { std.enc.Base64.UrlNoPad }) catch {
+            _ => []
+        }
+        if v1.len() > 0u64 {
+            return .Some(v1)
+        }
+    }
+    let v2 = std.enc.base64_decode_vec(tbs.view_of(), if has_pad { std.enc.Base64.Standard } else { std.enc.Base64.StandardNoPad }) catch {
+        _ => []
+    }
+    if v2.len() > 0u64 {
+        return .Some(v2)
+    }
+    let v3 = std.enc.base64_decode_vec(tbs.view_of(), std.enc.Base64.UrlNoPad) catch { _ => [] }
+    if v3.len() > 0u64 {
+        return .Some(v3)
+    }
+    .None
+}
+
+priv fn is_http_url(s: str) -> bool {
+    let t = s.trim()
+    t.starts_with("http://") || t.starts_with("https://")
+}
+
+pub fn parse_routing_urls(routing_header: str) -> GeoUrls {
+    let empty = GeoUrls { geosite_url: "", geoip_url: "" }
+    let s = routing_header.trim()
+    let lower = netutil.ascii_lower(s)
+    let marker = "://routing/"
+    let idx = lower.find(marker) catch { NotFound { .. } => return empty }
+    let bs = std.bytes.of_str(s)
+    let payload_start = idx + marker.len()
+    if payload_start >= bs.len() {
+        return empty
+    }
+    let tail = std.text.from_utf8_slice(bs.view_of()[payload_start..bs.len()]) catch { std.Malformed { .. } => return empty }
+    let b64_part = tail
+    if b64_part.starts_with("onadd/") {
+        let tbs = std.bytes.of_str(b64_part)
+        b64_part = std.text.from_utf8_slice(tbs.view_of()[6u64..tbs.len()]) catch { std.Malformed { .. } => return empty }
+    } else if b64_part.starts_with("add/") {
+        let tbs = std.bytes.of_str(b64_part)
+        b64_part = std.text.from_utf8_slice(tbs.view_of()[4u64..tbs.len()]) catch { std.Malformed { .. } => return empty }
+    }
+    let .Some(decoded) = decode_b64_flexible(b64_part) else { return empty }
+    let jdoc = codec.json_parse(decoded.view_of()) catch { _ => return empty }
+    let .Obj(fields) = jdoc else { return empty }
+
+    let gs_url = ""
+    let gi_url = ""
+    for f in fields {
+        if netutil.ascii_eq_ignore_case(f.key, "geositeurl") {
+            if f.value is .Str(v) && is_http_url(v) {
+                gs_url = v.trim()
+            }
+        } else if netutil.ascii_eq_ignore_case(f.key, "geoipurl") {
+            if f.value is .Str(v) && is_http_url(v) {
+                gi_url = v.trim()
+            }
+        }
+    }
+    GeoUrls {
+        geosite_url: gs_url,
+        geoip_url: gi_url,
+    }
+}
+
+pub fn GeoStore.fetch_dat(store: GeoStore, url: str, is_site: bool, now_ns: u64) -> Option<std.sync.Shared<GeoDatFile>> needs { http.Client, std.sys.Random } {
+    if !is_http_url(url) {
+        return .None
+    }
+    let key = if is_site { "site:$url" } else { "ip:$url" }
+    let target_url = url.clone()
+    let res = store.files.get_weighted(key, now_ns, { _k =>
+        let creq = http.ClientRequest.get(target_url.clone())
+            .with_timeout(http.ClientTimeout { connect_ms: 10_000u64, headers_ms: 15_000u64, total_ms: 30_000u64, idle_ms: 15_000u64 })
+            .with_max_response_bytes(config.MAX_DAT_BODY)
+        let resp = http.Client.execute(creq) catch {
+            e => return std.Result.Err(GeoError { message: "geo fetch error: ${e.describe()}" })
+        }
+        if resp.status != 200u16 {
+            return std.Result.Err(GeoError { message: "geo fetch status=${resp.status}" })
+        }
+        let w = resp.body.len()
+        let indexed = index_geo_dat(move resp.body, is_site) catch {
+            e => return std.Result.Err(e)
+        }
+        std.Result.Ok((indexed, w))
+    }) catch {
+        _ => return .None
+    }
+    match res {
+        std.Result.Ok(shared_dat) => .Some(shared_dat),
+        std.Result.Err(_) => .None,
+    }
+}
+
+pub fn GeoStore.lookup_category(store: GeoStore, url: str, file: GeoDatFile, cat_spec: str, is_site: bool) -> Option<Vec<str>> {
+    let cache_key = "${url}\n${netutil.ascii_lower(cat_spec)}"
+    let cached: Option<Vec<str>> = std.sync.Mutex.with(store.cats) { lru =>
+        lru.get(cache_key.clone())
+    }
+    if cached is .Some(v) {
+        return .Some(v)
+    }
+    let decoded = if is_site {
+        decode_geosite_category(file, cat_spec)
+    } else {
+        decode_geoip_category(file, cat_spec)
+    }
+    if decoded is .Some(v) {
+        let copy = v.clone()
+        std.sync.Mutex.with(store.cats) { lru =>
+            let _ = lru.put(cache_key.clone(), move copy)
+        }
+        return .Some(v)
+    }
+    .None
+}
+
+priv fn expand_geo_list(
+    items: [codec.JsonVal],
+    prefix: str,
+    url: str,
+    file_opt: Option<std.sync.Shared<GeoDatFile>>,
+    store: GeoStore,
+    is_site: bool,
+) -> (Vec<codec.JsonVal>, bool) {
+    let .Some(sh) = file_opt else {
+        let kept: Vec<codec.JsonVal> = []
+        for it in items { kept.push(it.clone()) }
+        return (kept, false)
+    }
+    let out: Vec<codec.JsonVal> = []
+    let changed = false
+    let pfx_len = prefix.len()
+    for it in items {
+        if it is .Str(s) {
+            let ls = netutil.ascii_lower(s)
+            if ls.starts_with(prefix) {
+                let sbs = std.bytes.of_str(s)
+                let cat = std.text.from_utf8_slice(sbs.view_of()[pfx_len..sbs.len()]) catch { std.Malformed { .. } => "" }
+                let expanded: Option<Vec<str>> = std.sync.Shared.with(sh) { f =>
+                    store.lookup_category(url, f, cat, is_site)
+                }
+                if expanded is .Some(entries) {
+                    changed = true
+                    for e in entries {
+                        if out.len() >= MAX_GEO_RULES_PER_ARRAY {
+                            break
+                        }
+                        out.push(codec.JsonVal.Str(e.clone()))
+                    }
+                    continue
+                }
+            }
+        }
+        if out.len() < MAX_GEO_RULES_PER_ARRAY {
+            out.push(it.clone())
+        }
+    }
+    (out, changed)
+}
+
+priv fn expand_profile_geo(
+    move prof: codec.JsonVal,
+    site_url: str,
+    site_file: Option<std.sync.Shared<GeoDatFile>>,
+    ip_url: str,
+    ip_file: Option<std.sync.Shared<GeoDatFile>>,
+    store: GeoStore,
+) -> (codec.JsonVal, bool) {
+    let fields = match move prof {
+        .Obj(fs) => fs,
+        other => return (other, false),
+    }
+    let any_changed = false
+
+    if codec.json_obj_get(fields.view_of(), "routing") is .Some(rv) {
+        if rv is .Obj(rfields) {
+            let rf_mut = rfields.clone()
+            let r_changed = false
+            if codec.json_obj_get(rf_mut.view_of(), "rules") is .Some(rules_v) {
+                if rules_v is .Arr(rules_arr) {
+                    let new_rules: Vec<codec.JsonVal> = []
+                    for rule in rules_arr {
+                        if rule is .Obj(rule_fs) {
+                            let rfm = rule_fs.clone()
+                            if codec.json_obj_get(rfm.view_of(), "domain") is .Some(dv) {
+                                if dv is .Arr(darr) {
+                                    let (nd, ch) = expand_geo_list(darr.view_of(), "geosite:", site_url, site_file, store, true)
+                                    if ch {
+                                        codec.json_obj_set(mut rfm, "domain", codec.JsonVal.Arr(nd))
+                                        r_changed = true
+                                    }
+                                }
+                            }
+                            if codec.json_obj_get(rfm.view_of(), "ip") is .Some(iv) {
+                                if iv is .Arr(iarr) {
+                                    let (ni, ch) = expand_geo_list(iarr.view_of(), "geoip:", ip_url, ip_file, store, false)
+                                    if ch {
+                                        codec.json_obj_set(mut rfm, "ip", codec.JsonVal.Arr(ni))
+                                        r_changed = true
+                                    }
+                                }
+                            }
+                            new_rules.push(codec.JsonVal.Obj(rfm))
+                        } else {
+                            new_rules.push(rule.clone())
+                        }
+                    }
+                    if r_changed {
+                        codec.json_obj_set(mut rf_mut, "rules", codec.JsonVal.Arr(new_rules))
+                        codec.json_obj_set(mut fields, "routing", codec.JsonVal.Obj(rf_mut))
+                        any_changed = true
+                    }
+                }
+            }
+        }
+    }
+
+    if codec.json_obj_get(fields.view_of(), "dns") is .Some(dv) {
+        if dv is .Obj(dfields) {
+            let df_mut = dfields.clone()
+            let d_changed = false
+            if codec.json_obj_get(df_mut.view_of(), "servers") is .Some(sv) {
+                if sv is .Arr(sarr) {
+                    let new_servers: Vec<codec.JsonVal> = []
+                    for srv in sarr {
+                        if srv is .Obj(sfs) {
+                            let sfm = sfs.clone()
+                            if codec.json_obj_get(sfm.view_of(), "domains") is .Some(sdv) {
+                                if sdv is .Arr(sdarr) {
+                                    let (nd, ch) = expand_geo_list(sdarr.view_of(), "geosite:", site_url, site_file, store, true)
+                                    if ch {
+                                        codec.json_obj_set(mut sfm, "domains", codec.JsonVal.Arr(nd))
+                                        d_changed = true
+                                    }
+                                }
+                            }
+                            if codec.json_obj_get(sfm.view_of(), "expectIPs") is .Some(eiv) {
+                                if eiv is .Arr(eiarr) {
+                                    let (ni, ch) = expand_geo_list(eiarr.view_of(), "geoip:", ip_url, ip_file, store, false)
+                                    if ch {
+                                        codec.json_obj_set(mut sfm, "expectIPs", codec.JsonVal.Arr(ni))
+                                        d_changed = true
+                                    }
+                                }
+                            }
+                            new_servers.push(codec.JsonVal.Obj(sfm))
+                        } else {
+                            new_servers.push(srv.clone())
+                        }
+                    }
+                    if d_changed {
+                        codec.json_obj_set(mut df_mut, "servers", codec.JsonVal.Arr(new_servers))
+                        codec.json_obj_set(mut fields, "dns", codec.JsonVal.Obj(df_mut))
+                        any_changed = true
+                    }
+                }
+            }
+        }
+    }
+
+    (codec.JsonVal.Obj(fields), any_changed)
+}
+
+pub fn expand_xray_doc_geo(
+    move root: codec.JsonVal,
+    site_url: str,
+    site_file: Option<std.sync.Shared<GeoDatFile>>,
+    ip_url: str,
+    ip_file: Option<std.sync.Shared<GeoDatFile>>,
+    store: GeoStore,
+) -> (codec.JsonVal, bool) {
+    if site_file.is_none() && ip_file.is_none() {
+        return (root, false)
+    }
+    match move root {
+        .Arr(items) => {
+            let out: Vec<codec.JsonVal> = []
+            let changed = false
+            for it in items {
+                let (ep, ch) = expand_profile_geo(it.clone(), site_url, site_file, ip_url, ip_file, store)
+                if ch { changed = true }
+                out.push(move ep)
+            }
+            (codec.JsonVal.Arr(out), changed)
+        },
+        .Obj(fs) => {
+            expand_profile_geo(codec.JsonVal.Obj(fs), site_url, site_file, ip_url, ip_file, store)
+        },
+        other => (other, false),
+    }
+}

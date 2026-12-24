@@ -1,0 +1,32 @@
+namespace subscription;
+
+test "linked_subs_merge_all_formats" {
+    provide { std.sys.Host } {
+        let p_xray = std.bytes.of_str("[{\"remarks\":\"Main\",\"outbounds\":[]}]")
+        let c_xray = std.bytes.of_str("[{\"remarks\":\"Main\",\"outbounds\":[]},{\"remarks\":\"Extra\",\"outbounds\":[]}]")
+        let linked_x: Vec<Vec<u8>> = [c_xray]
+        let (mx, chx) = merge_linked_bodies(p_xray.view_of(), linked_x.view_of())
+        assert chx
+        let mx_str = std.text.from_utf8_slice(mx.view_of())?
+        assert mx_str.contains("Main (2)")
+        assert mx_str.contains("Extra")
+
+        let p_sb = std.bytes.of_str("{\"outbounds\":[{\"type\":\"selector\",\"tag\":\"proxy\",\"outbounds\":[\"node-1\",\"direct\"]},{\"type\":\"vless\",\"tag\":\"node-1\",\"server\":\"1.1.1.1\",\"server_port\":443},{\"type\":\"direct\",\"tag\":\"direct\"}]}")
+        let c_sb = std.bytes.of_str("{\"outbounds\":[{\"type\":\"selector\",\"tag\":\"proxy\",\"outbounds\":[\"node-1\"]},{\"type\":\"vless\",\"tag\":\"node-1\",\"server\":\"2.2.2.2\",\"server_port\":443},{\"type\":\"direct\",\"tag\":\"direct\"}]}")
+        let linked_sb: Vec<Vec<u8>> = [c_sb]
+        let (msb, chsb) = merge_linked_bodies(p_sb.view_of(), linked_sb.view_of())
+        assert chsb
+        let msb_str = std.text.from_utf8_slice(msb.view_of())?
+        assert msb_str.contains("node-1 (2)")
+
+        let u1 = std.enc.base64_str(std.bytes.of_str("vless://a@1.1.1.1:443#A\n").view_of(), std.enc.Base64.Standard)
+        let u2 = std.enc.base64_str(std.bytes.of_str("vless://b@2.2.2.2:443#B\n").view_of(), std.enc.Base64.Standard)
+        let linked_u: Vec<Vec<u8>> = [std.bytes.of_str(u2)]
+        let (mu, chu) = merge_linked_bodies(std.bytes.of_str(u1).view_of(), linked_u.view_of())
+        assert chu
+        let dec = std.enc.base64_decode_vec(mu.view_of(), std.enc.Base64.Standard)?
+        let dstr = std.text.from_utf8_slice(dec.view_of())?
+        assert dstr.contains("vless://a@1.1.1.1:443#A")
+        assert dstr.contains("vless://b@2.2.2.2:443#B")
+    }
+}

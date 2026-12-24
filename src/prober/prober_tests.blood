@@ -1,0 +1,167 @@
+namespace prober;
+
+test "parse_builtin_checker_yaml" {
+    let yml = """
+sources:
+  wl_short:
+    type: static_uris
+    checker: builtin
+    uris:
+      - "vless://11111111-1111-1111-1111-111111111111@1.2.3.4:443?security=tls&type=tcp#node-a"
+  wl_full:
+    type: static_uris
+    tag_prefix: proxy-wl
+    checker:
+      type: builtin
+      interval: 30s
+      timeout: 3s
+      url: http://cp.cloudflare.com/generate_204
+      expected_status: 204
+      concurrency: 8
+      max_latency_ms: 1500
+      sort_by_latency: true
+      fail_open: false
+    uris:
+      - "vless://22222222-2222-2222-2222-222222222222@5.6.7.8:443?security=tls&type=tcp#node-b"
+      - "vless://33333333-3333-3333-3333-333333333333@9.10.11.12:8443?security=tls&type=tcp#node-c"
+hosts:
+  - name: "Anchor"
+    mode: replace_host
+    source: wl_full
+"""
+    provide { std.sys.Host } {
+        let bs = std.bytes.of_str(yml)
+        let spec = injector.parse_injector_spec_bytes(bs.view_of()) catch {
+            _ => { assert false; return }
+        }
+        assert spec.has_builtin_checker
+        assert spec.sources.len() == 2u64
+
+        let .Some(s1) = spec.find_source("wl_short") else { assert false; return }
+        assert s1.checker_mode is injector.CheckerMode.Builtin
+        assert s1.builtin_check.interval_secs == 20u64
+        assert s1.builtin_check.expected_status == 204u16
+        assert s1.builtin_check.fail_open
+
+        let .Some(s2) = spec.find_source("wl_full") else { assert false; return }
+        assert s2.checker_mode is injector.CheckerMode.Builtin
+        assert s2.builtin_check.interval_secs == 30u64
+        assert s2.builtin_check.timeout_ms == 3000u64
+        assert s2.builtin_check.url == "http://cp.cloudflare.com/generate_204"
+        assert s2.builtin_check.concurrency == 8u64
+        assert s2.builtin_check.max_latency_ms == 1500u64
+        assert s2.builtin_check.sort_by_latency
+        assert !s2.builtin_check.fail_open
+    }
+}
+
+test "build_xray_probe_config_and_hash" {
+    let ob1 = codec.JsonVal.Raw("{\"tag\":\"proxy-wl-1\",\"protocol\":\"vless\",\"settings\":{\"vnext\":[{\"address\":\"1.2.3.4\",\"port\":443,\"users\":[{\"id\":\"11111111-1111-1111-1111-111111111111\",\"encryption\":\"none\"}]}]},\"streamSettings\":{\"security\":\"reality\"}}")
+    let ob2 = codec.JsonVal.Raw("{\"tag\":\"proxy-wl-2\",\"protocol\":\"trojan\",\"settings\":{\"servers\":[{\"address\":\"5.6.7.8\",\"port\":8443,\"password\":\"secret\"}]},\"streamSettings\":{\"security\":\"tls\"}}")
+
+    let ob_plain_pub = codec.JsonVal.Raw("{\"tag\":\"plain-pub\",\"protocol\":\"vless\",\"settings\":{\"vnext\":[{\"address\":\"1.2.3.4\",\"port\":80,\"users\":[{\"id\":\"11111111-1111-1111-1111-111111111111\",\"encryption\":\"none\"}]}]}}")
+    assert rewrite_outbound_for_probe(ob_plain_pub, "p_x", true).is_none()
+    let ob_plain_tr = codec.JsonVal.Raw("{\"tag\":\"plain-tr\",\"protocol\":\"trojan\",\"settings\":{\"servers\":[{\"address\":\"5.6.7.8\",\"port\":80,\"password\":\"secret\"}]}}")
+    assert rewrite_outbound_for_probe(ob_plain_tr, "p_y", true).is_none()
+    let ob_plain_priv = codec.JsonVal.Raw("{\"tag\":\"plain-priv\",\"protocol\":\"vless\",\"settings\":{\"vnext\":[{\"address\":\"127.0.0.1\",\"port\":1,\"users\":[{\"id\":\"11111111-1111-1111-1111-111111111111\",\"encryption\":\"none\"}]}]}}")
+    assert rewrite_outbound_for_probe(ob_plain_priv, "p_z", true).is_some()
+
+    let .Some((tag1, addr1, j1)) = rewrite_outbound_for_probe(ob1, "p_0", false) else { assert false; return }
+    assert tag1 == "proxy-wl-1"
+    assert addr1 == "1.2.3.4:443"
+    assert j1.contains("\"tag\":\"p_0\"")
+    assert j1.contains("\"vnext\"")
+
+    let .Some((tag1_v26, addr1_v26, j1_v26)) = rewrite_outbound_for_probe(ob1, "p_0", true) else { assert false; return }
+    assert tag1_v26 == "proxy-wl-1"
+    assert addr1_v26 == "1.2.3.4:443"
+    assert !j1_v26.contains("\"vnext\"")
+    assert j1_v26.contains("\"address\":\"1.2.3.4\"")
+    assert j1_v26.contains("\"id\":\"11111111-1111-1111-1111-111111111111\"")
+
+    let .Some((tag2, addr2, j2)) = rewrite_outbound_for_probe(ob2, "p_1", true) else { assert false; return }
+    assert tag2 == "proxy-wl-2"
+    assert addr2 == "5.6.7.8:8443"
+    assert j2.contains("\"tag\":\"p_1\"")
+    assert !j2.contains("\"servers\"")
+    assert j2.contains("\"password\":\"secret\"")
+
+    assert parse_xray_major_version("Xray 26.12.22 (Xray, Penetrates Everything.)") == 26u64
+    assert parse_xray_major_version("Xray 25.12.8 (Xray, Penetrates Everything.)") == 25u64
+
+    let targets: Vec<ProbeTarget> = [
+        ProbeTarget { source_name: "wl", cache_key: "k1", node_idx: 0u64, probe_user: "p_0", orig_tag: tag1_v26, address: addr1_v26, outbound_json: j1_v26 },
+        ProbeTarget { source_name: "wl", cache_key: "k1", node_idx: 1u64, probe_user: "p_1", orig_tag: tag2, address: addr2, outbound_json: j2 },
+    ]
+
+    let h1 = compute_topology_hash(targets.view_of())
+    let h2 = compute_topology_hash(targets.view_of())
+    assert h1 == h2
+    assert h1 != 0u64
+
+    let cfg_str = build_xray_probe_config(19876u16, "deadbeef", targets.view_of())
+    let parsed = codec.json_parse(std.bytes.of_str(cfg_str).view_of()) catch {
+        _ => { assert false; return }
+    }
+    let .Obj(top) = parsed else { assert false; return }
+
+    let .Some(.Arr(inbs)) = codec.json_obj_get(top.view_of(), "inbounds") else { assert false; return }
+    assert inbs.len() == 1u64
+    let .Obj(in0) = inbs[0u64] else { assert false; return }
+    assert (codec.json_obj_get_u64(in0.view_of(), "port") ?? 0u64) == 19876u64
+    let .Some(.Obj(iset)) = codec.json_obj_get(in0.view_of(), "settings") else { assert false; return }
+    let .Some(.Arr(accs)) = codec.json_obj_get(iset.view_of(), "accounts") else { assert false; return }
+    assert accs.len() == 2u64
+
+    let .Some(.Arr(outs)) = codec.json_obj_get(top.view_of(), "outbounds") else { assert false; return }
+    assert outs.len() == 2u64
+
+    let .Some(.Obj(rt)) = codec.json_obj_get(top.view_of(), "routing") else { assert false; return }
+    let .Some(.Arr(rules)) = codec.json_obj_get(rt.view_of(), "rules") else { assert false; return }
+    assert rules.len() == 2u64
+}
+
+test "filter_reorder_payload_alignment" {
+    let raw = injector.SourcePayload {
+        xray_outbounds: [codec.JsonVal.Str("x0"), codec.JsonVal.Str("x1"), codec.JsonVal.Str("x2")],
+        singbox_outbounds: [codec.JsonVal.Str("s0"), codec.JsonVal.Str("s1"), codec.JsonVal.Str("s2")],
+        singbox_tags: ["t0", "t1", "t2"],
+        mihomo_proxies: [codec.JsonVal.Str("m0"), codec.JsonVal.Str("m1"), codec.JsonVal.Str("m2")],
+        mihomo_names: [codec.JsonVal.Str("n0"), codec.JsonVal.Str("n1"), codec.JsonVal.Str("n2")],
+        uris: ["u0", "u1", "u2"],
+    }
+    let keep: Vec<u64> = [2u64, 0u64]
+    let out = injector.filter_reorder_payload(raw, keep.view_of())
+    assert out.xray_outbounds.len() == 2u64
+    assert out.singbox_tags.len() == 2u64
+    assert out.singbox_tags[0u64] == "t2"
+    assert out.singbox_tags[1u64] == "t0"
+    assert out.uris[0u64] == "u2"
+    assert out.uris[1u64] == "u0"
+}
+
+test "render_prometheus_metrics_escaping" {
+    let res: Vec<injector.ProbeSourceResult> = [
+        injector.ProbeSourceResult {
+            source_name: "wl_main",
+            cache_key: "k",
+            payload: injector.SourcePayload.empty(),
+            nodes_total: 2u64,
+            nodes_up: 1u64,
+            min_ms: 85u64,
+            p50_ms: 85u64,
+            stats: [
+                injector.ProbeNodeStat { tag: "node \"1\"\\a", address: "1.2.3.4:443", up: true, latency_ms: 85u64 },
+                injector.ProbeNodeStat { tag: "node-down", address: "5.6.7.8:443", up: false, latency_ms: 0u64 },
+            ],
+            updated_ns: 1000u64,
+        },
+    ]
+    let text = render_prometheus_metrics(res.view_of())
+    assert text.contains("pulse_prober_source_total{source=\"wl_main\"} 2\n")
+    assert text.contains("pulse_prober_source_up_total{source=\"wl_main\"} 1\n")
+    assert text.contains("pulse_prober_node_up{source=\"wl_main\",tag=\"node \\\"1\\\"\\\\a\",address=\"1.2.3.4:443\"} 1\n")
+    assert text.contains("pulse_prober_node_up{source=\"wl_main\",tag=\"node-down\",address=\"5.6.7.8:443\"} 0\n")
+    assert text.contains("pulse_prober_node_latency_ms{source=\"wl_main\",tag=\"node \\\"1\\\"\\\\a\",address=\"1.2.3.4:443\"} 85\n")
+    assert !text.contains("pulse_prober_node_latency_ms{source=\"wl_main\",tag=\"node-down\"")
+}

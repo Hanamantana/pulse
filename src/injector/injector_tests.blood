@@ -1,0 +1,187 @@
+namespace injector;
+
+test "multi_protocol_uri_parsing" {
+    let .Some(tr) = parse_any_uri("trojan://secretpass@1.2.3.4:443?sni=example.com&fp=chrome&alpn=h2,http/1.1#TR", "tr-1") else { assert false }
+    assert tr.address == "1.2.3.4"
+    assert tr.port == 443u16
+    assert tr.xray_json.is_some()
+    assert tr.singbox_json.is_some()
+    assert tr.mihomo_json.is_some()
+
+    let ui = std.enc.base64_str(std.bytes.of_str("aes-256-gcm:mysecret").view_of(), std.enc.Base64.Standard)
+    let .Some(ss) = parse_any_uri("ss://${ui}@5.6.7.8:8388#SS", "ss-1") else { assert false }
+    assert ss.address == "5.6.7.8"
+    assert ss.port == 8388u16
+    assert ss.xray_json.is_some()
+    assert ss.singbox_json.is_some()
+    assert ss.mihomo_json.is_some()
+
+    let .Some(hy) = parse_any_uri("hysteria2://hy2pass@9.9.9.9:8443?sni=hy.example.com&insecure=1&obfs=salamander&obfs-password=obfspw#HY2", "hy-1") else { assert false }
+    assert hy.port == 8443u16
+    assert hy.xray_json.is_none()
+    assert hy.singbox_json.is_some()
+    assert hy.mihomo_json.is_some()
+}
+
+test "injectors_yaml_spec_and_trust_routing" {
+    provide { std.sys.Host } {
+        let cfg_yaml = """
+sources:
+  priv_pool:
+    type: static_uris
+    tag_prefix: priv
+    uris:
+      - "trojan://pw1@10.1.1.1:443?sni=a.example.com#A"
+  pub_pool:
+    type: static_uris
+    tag_prefix: pub
+    uris:
+      - "trojan://pw2@10.2.2.2:443?sni=b.example.com#B"
+  warp_raw:
+    type: raw
+    xray:
+      - tag: warp-out
+        protocol: wireguard
+        settings:
+          secretKey: "testkey"
+    mihomo:
+      - name: warp-out
+        type: wireguard
+        server: 162.159.192.1
+        port: 2408
+    singbox:
+      - type: wireguard
+        tag: warp-out
+        server: 162.159.192.1
+        server_port: 2408
+
+hosts:
+  - name: "Reserve Host"
+    aliases: ["RESERVE"]
+    mode: replace_host
+    by_trust:
+      trusted: priv_pool
+      user: pub_pool
+      default: drop
+    mihomo:
+      as: url-test
+      hidden: true
+    singbox:
+      as: urltest
+    uri:
+      enabled: true
+      tag_prefix: "Reserve #"
+  - name: "WARP"
+    mode: replace_host
+    min_trust_level: 2
+    source: warp_raw
+    mihomo:
+      as: inline
+    singbox:
+      as: inline
+"""
+        let spec = parse_injector_spec_bytes(std.bytes.of_str(cfg_yaml).view_of())?
+        assert spec.sources.len() == 3u64
+        assert spec.hosts.len() == 2u64
+        assert spec.needs_trust
+        assert spec.has_uri_mounts
+
+        let h0 = spec.hosts[0u64]
+        assert h0.resolve_action("trusted", 3i64) is .UseSource("priv_pool")
+        assert h0.resolve_action("user", 2i64) is .UseSource("pub_pool")
+        assert h0.resolve_action("newbie", 1i64) is .Drop
+        assert h0.resolve_action("", 0i64) is .Drop
+
+        let h1 = spec.hosts[1u64]
+        assert h1.resolve_action("newbie", 1i64) is .Drop
+        assert h1.resolve_action("user", 2i64) is .UseSource("warp_raw")
+        assert h1.resolve_action("trusted", 3i64) is .UseSource("warp_raw")
+
+        let mh_raw = """
+proxies:
+  - { name: "Main DE", type: vless, server: 1.1.1.1, port: 443 }
+  - { name: "Reserve Host", type: vless, server: 0.0.0.0, port: 1 }
+  - { name: "WARP", type: vless, server: 0.0.0.0, port: 1 }
+proxy-groups:
+  - name: "VPN"
+    type: select
+    proxies:
+      - "Main DE"
+      - "Reserve Host"
+      - "WARP"
+"""
+        let ydoc = yaml.parse_bytes(std.bytes.of_str(mh_raw).view_of())?
+        let .Some(mh_root) = codec.yaml_to_jsonval(ydoc) else { assert false }
+
+        let .Some(priv_src) = spec.find_source("priv_pool") else { assert false }
+        let .Some(warp_src) = spec.find_source("warp_raw") else { assert false }
+        let (mh1, ch1) = apply_mihomo_mount(mh_root.clone(), h0, .UseSource("priv_pool"), priv_src.static_payload.clone())
+        assert ch1
+        let (mh2, ch2) = apply_mihomo_mount(move mh1, h1, .UseSource("warp_raw"), warp_src.static_payload.clone())
+        assert ch2
+        let mh_out = std.text.from_utf8_slice(codec.jsonval_to_yaml(mh2).view_of())?
+        assert mh_out.contains("priv-1")
+        assert mh_out.contains("warp-out")
+        assert mh_out.contains("\"type\":\"url-test\"")
+        assert mh_out.contains("\"name\":\"Reserve Host\"")
+        assert !mh_out.contains("0.0.0.0")
+
+        let (mh_d1, cd1) = apply_mihomo_mount(mh_root.clone(), h0, .Drop, .None)
+        assert cd1
+        let (mh_d2, cd2) = apply_mihomo_mount(move mh_d1, h1, .Drop, .None)
+        assert cd2
+        let mh_drop_out = std.text.from_utf8_slice(codec.jsonval_to_yaml(mh_d2).view_of())?
+        assert !mh_drop_out.contains("Reserve Host")
+        assert !mh_drop_out.contains("WARP")
+        assert mh_drop_out.contains("Main DE")
+
+        let xray_raw = "[{\"remarks\":\"Main\",\"outbounds\":[{\"tag\":\"proxy\",\"protocol\":\"vless\",\"settings\":{\"vnext\":[{\"address\":\"1.1.1.1\",\"port\":443}]}}]},{\"remarks\":\"RESERVE\",\"outbounds\":[{\"tag\":\"dummy\",\"protocol\":\"vless\",\"settings\":{\"vnext\":[{\"address\":\"0.0.0.0\",\"port\":1}]}},{\"tag\":\"direct\",\"protocol\":\"freedom\"}]}]"
+        let xroot = codec.json_parse(std.bytes.of_str(xray_raw).view_of())?
+        let (x_inj, xch) = apply_xray_mount(xroot.clone(), h0, .UseSource("priv_pool"), priv_src.static_payload.clone(), .None, "")
+        assert xch
+        let x_inj_s = codec.json_stringify_str(x_inj)
+        assert x_inj_s.contains("10.1.1.1")
+        assert !x_inj_s.contains("0.0.0.0")
+        assert x_inj_s.contains("\"direct\"")
+
+        let (x_drop, xdch) = apply_xray_mount(move xroot, h0, .Drop, .None, .None, "")
+        assert xdch
+        let x_drop_s = codec.json_stringify_str(x_drop)
+        assert !x_drop_s.contains("RESERVE")
+        assert x_drop_s.contains("Main")
+
+        let sb_raw = "{\"outbounds\":[{\"type\":\"selector\",\"tag\":\"proxy\",\"outbounds\":[\"node-1\",\"WARP\",\"direct\"]},{\"type\":\"vless\",\"tag\":\"node-1\",\"server\":\"1.1.1.1\",\"server_port\":443},{\"type\":\"vless\",\"tag\":\"WARP\",\"server\":\"0.0.0.0\",\"server_port\":1},{\"type\":\"direct\",\"tag\":\"direct\"}]}"
+        let sbroot = codec.json_parse(std.bytes.of_str(sb_raw).view_of())?
+        let (sb_inj, sbch) = apply_singbox_mount(sbroot.clone(), h1, .UseSource("warp_raw"), warp_src.static_payload.clone())
+        assert sbch
+        let sb_inj_s = codec.json_stringify_str(sb_inj)
+        assert sb_inj_s.contains("warp-out")
+        assert !sb_inj_s.contains("\"WARP\"")
+        assert !sb_inj_s.contains("0.0.0.0")
+
+        let (sb_drop, sbdch) = apply_singbox_mount(move sbroot, h1, .Drop, .None)
+        assert sbdch
+        let sb_drop_s = codec.json_stringify_str(sb_drop)
+        assert !sb_drop_s.contains("WARP")
+        assert sb_drop_s.contains("node-1")
+
+        let uri_plain = "vless://u@1.1.1.1:443#Main\nvless://u@0.0.0.0:1#Reserve%20Host\n"
+        let uri_b64 = std.enc.base64_str(std.bytes.of_str(uri_plain).view_of(), std.enc.Base64.Standard)
+        let rm_ok: Vec<ResolvedMount> = [ResolvedMount { mount: h0.clone(), action: .UseSource("priv_pool"), payload: priv_src.static_payload.clone() }]
+        let (u_out, uch) = apply_uri_mounts(std.bytes.of_str(uri_b64).view_of(), rm_ok.view_of())
+        assert uch
+        let u_dec = std.enc.base64_decode_vec(u_out.view_of(), std.enc.Base64.Standard)?
+        let u_str = std.text.from_utf8_slice(u_dec.view_of())?
+        assert u_str.contains("trojan://pw1@10.1.1.1:443")
+        assert u_str.contains("#Reserve%20%231")
+        assert !u_str.contains("0.0.0.0")
+
+        let rm_drop: Vec<ResolvedMount> = [ResolvedMount { mount: h0.clone(), action: .Drop, payload: .None }]
+        let (ud_out, udch) = apply_uri_mounts(std.bytes.of_str(uri_b64).view_of(), rm_drop.view_of())
+        assert udch
+        let ud_dec = std.enc.base64_decode_vec(ud_out.view_of(), std.enc.Base64.Standard)?
+        let ud_str = std.text.from_utf8_slice(ud_dec.view_of())?
+        assert ud_str.contains("1.1.1.1")
+        assert !ud_str.contains("Reserve")
+    }
+}

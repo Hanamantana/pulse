@@ -1,0 +1,36 @@
+namespace page;
+
+test "crypto_links_and_qr_and_html_escape" {
+    provide { std.sys.Host } {
+        let url = "https://sub.example.com/abc12345"
+        let c3 = happ_crypt3_link(url)?
+        let c4 = happ_crypt4_link(url)?
+        let i1 = incy_crypt1_link(url, "Subscription")?
+        assert c3.starts_with("happ://crypt3/")
+        assert c4.starts_with("happ://crypt4/")
+        assert i1.starts_with("incy://crypt1/")
+        let svg = qr_to_svg(url)
+        assert svg.starts_with("<svg ")
+        assert svg.contains("<path ")
+        assert html_escape("<script>&\"'</script>") == "&lt;script&gt;&amp;&quot;&#39;&lt;/script&gt;"
+    }
+}
+
+test "remnawave_subpage_v1_config_parsing_and_render" {
+    provide { std.sys.Host } {
+        let raw = "{\"response\":{\"config\":{\"locales\":[\"ru\"],\"brandingSettings\":{\"title\":\"Test VPN\",\"logoUrl\":\"https://cdn.example.com/logo.svg\",\"supportUrl\":\"https://t.me/test_support\"},\"baseSettings\":{\"metaTitle\":\"Test VPN Sub\",\"metaDescription\":\"Desc\",\"hideGetLinkButton\":false},\"platforms\":{\"ios\":{\"displayName\":{\"ru\":\"iOS\"},\"apps\":[{\"name\":\"Happ\",\"isFeatured\":true,\"blocks\":[{\"title\":{\"ru\":\"Добавить\"},\"description\":{\"ru\":\"Нажмите кнопку\"},\"buttons\":[{\"type\":\"subscriptionLink\",\"text\":{\"ru\":\"Импорт\"},\"link\":\"{{HAPP_CRYPT4_LINK}}\"}]}]}]},\"appleTV\":{\"displayName\":{\"ru\":\"Apple TV\"},\"apps\":[{\"name\":\"Happ\",\"blocks\":[{\"title\":{\"ru\":\"ТВ\"},\"buttons\":[{\"type\":\"subscriptionLink\",\"text\":{\"ru\":\"Отправить\"},\"link\":\"https://tv.example.com/{{HAPP_CODE}}\"}]}]}]}}}}}"
+        let sc = panel.parse_subpage_config_templates(std.bytes.of_str(raw).view_of())
+        assert sc.title == "Test VPN"
+        assert sc.logo_url == "https://cdn.example.com/logo.svg"
+        assert sc.support_url == "https://t.me/test_support"
+        assert sc.meta_title == "Test VPN Sub"
+        assert sc.tv_enabled
+        assert sc.platforms.len() == 2u64
+        assert sc.platforms[0u64].id == "ios"
+        assert sc.platforms[0u64].apps[0u64].name == "Happ"
+        assert sc.platforms[1u64].id == "appleTV"
+
+        let resolved = resolve_url_template("rabbithole://add/{{SUBSCRIPTION_LINK}}?u={{USERNAME}}&c={{HAPP_CRYPT4_LINK}}", "https://sub.example.com/u1", "happ://crypt4/abc", "", "", "alice")
+        assert resolved == "rabbithole://add/https://sub.example.com/u1?u=alice&c=happ://crypt4/abc"
+    }
+}

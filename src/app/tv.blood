@@ -1,0 +1,165 @@
+namespace app;
+
+pub const TV_MAX_BODY_BYTES: u64 = 8_192u64
+pub const TV_MAX_URL_LEN: u64 = 2_048u64
+
+pub struct TvLimiter {
+    pub inner: std.sync.Mutex<ratelimit.KeyedLimiter<str>>,
+}
+
+pub fn TvLimiter.new() -> TvLimiter fails { config.ConfigError } {
+    let rate = ratelimit.Rate.per_minute(10u64)
+    let cfg = ratelimit.KeyedConfig {
+        rate: rate,
+        burst: 5u64,
+        max_keys: 4096u64,
+        shards: 0u64,
+    }
+    let lim = ratelimit.KeyedLimiter.new<str>(cfg) catch {
+        _ => fail config.ConfigError { message: "failed to initialize TV rate limiter" }
+    }
+    TvLimiter {
+        inner: std.sync.Mutex.new(lim),
+    }
+}
+
+pub fn TvLimiter.allow(tv: TvLimiter, ip: str, now_ns: u64) -> bool {
+    let key = netutil.rate_limit_key(ip)
+    std.sync.Mutex.with(tv.inner) { lim =>
+        if lim.len() > 3500u64 {
+            let _ = lim.retain_recent(now_ns)
+        }
+        lim.allow(key.clone(), now_ns) catch { _ => false }
+    }
+}
+
+pub fn TvLimiter.close(move tv: TvLimiter) {
+    let _ = std.sync.Mutex.into_inner(move tv.inner)
+}
+
+priv fn is_allowed_tv_url(u: str) -> bool {
+    if u.is_empty() || u.len() > TV_MAX_URL_LEN {
+        return false
+    }
+    let lu = netutil.ascii_lower(u)
+    lu.starts_with("http://") || lu.starts_with("https://") || lu.starts_with("happ://")
+}
+
+pub fn handle_tv_sendcode(
+    cfg: config.Config,
+    pcache: panel.PanelCache,
+    limiter: TvLimiter,
+    code: str,
+    body: [u8],
+    client_ip: str,
+    now_ns: u64,
+) -> http.Response needs { http.Client } {
+    if !cfg.subpage_config_uuid.is_empty() {
+        let enabled = match pcache.get_subpage_config(cfg, cfg.subpage_config_uuid, now_ns) {
+            .Some(sc) => sc.tv_enabled,
+            .None => false,
+        }
+        if !enabled {
+            return http.Response {
+                status: 404u16,
+                content_type: "application/json",
+                headers: "Cache-Control: no-store\r\n",
+                body: http.Body.Text("{\"error\":\"tv pairing disabled\"}"),
+            }
+        }
+    }
+
+    if !netutil.is_valid_path_param(code, 64u64) {
+        return http.Response {
+            status: 400u16,
+            content_type: "application/json",
+            headers: "Cache-Control: no-store\r\n",
+            body: http.Body.Text("{\"error\":\"invalid tv code\"}"),
+        }
+    }
+
+    if !limiter.allow(client_ip, now_ns) {
+        return http.Response {
+            status: 429u16,
+            content_type: "application/json",
+            headers: "Cache-Control: no-store\r\nRetry-After: 6\r\n",
+            body: http.Body.Text("{\"error\":\"too many requests\"}"),
+        }
+    }
+
+    if body.len == 0u64 || body.len > TV_MAX_BODY_BYTES {
+        return http.Response {
+            status: 400u16,
+            content_type: "application/json",
+            headers: "Cache-Control: no-store\r\n",
+            body: http.Body.Text("{\"error\":\"invalid request body\"}"),
+        }
+    }
+
+    let doc = codec.json_parse(body) catch {
+        _ => return http.Response {
+            status: 400u16,
+            content_type: "application/json",
+            headers: "Cache-Control: no-store\r\n",
+            body: http.Body.Text("{\"error\":\"malformed json\"}"),
+        }
+    }
+    let url = match doc {
+        .Obj(fs) => (codec.json_obj_get_str(fs.view_of(), "url") ?? "").trim(),
+        _ => "",
+    }
+    if !is_allowed_tv_url(url) {
+        return http.Response {
+            status: 400u16,
+            content_type: "application/json",
+            headers: "Cache-Control: no-store\r\n",
+            body: http.Body.Text("{\"error\":\"invalid subscription url\"}"),
+        }
+    }
+
+    let b64 = std.enc.base64_str(std.bytes.of_str(url).view_of(), std.enc.Base64.Standard)
+    let payload_str = "{\"data\":${std.json.encode(b64)}}"
+    let target = "${cfg.tv_base_url}/${netutil.url_path_escape(code)}"
+
+    let hdrs = http.ClientHeaders.new()
+    hdrs.set("Content-Type", "application/json") catch { _ => () }
+    hdrs.set("User-Agent", "pulse/1.0") catch { _ => () }
+
+    let creq = http.ClientRequest {
+        method: http.Method.Post,
+        url: target,
+        headers: hdrs,
+        body: http.ClientBody.Bytes(std.bytes.of_str(payload_str)),
+        timeout: panel.panel_timeout(),
+        max_response_bytes: 65_536u64,
+    }
+
+    let resp = http.Client.execute(creq) catch {
+        e => {
+            let desc = e.describe()
+            let st: u16 = if netutil.contains_ascii_ci(desc, "timeout") || netutil.contains_ascii_ci(desc, "timed out") { 504u16 } else { 502u16 }
+            return http.Response {
+                status: st,
+                content_type: "application/json",
+                headers: "Cache-Control: no-store\r\n",
+                body: http.Body.Text("{\"error\":\"tv upstream error\"}"),
+            }
+        }
+    }
+
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        return http.Response {
+            status: 502u16,
+            content_type: "application/json",
+            headers: "Cache-Control: no-store\r\n",
+            body: http.Body.Text("{\"error\":\"tv upstream rejected code\"}"),
+        }
+    }
+
+    http.Response {
+        status: 200u16,
+        content_type: "application/json",
+        headers: "Cache-Control: no-store\r\n",
+        body: http.Body.Text("{\"ok\":true}"),
+    }
+}

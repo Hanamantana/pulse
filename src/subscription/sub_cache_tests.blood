@@ -1,0 +1,143 @@
+namespace subscription;
+
+priv fn test_cache_cfg(max_bytes: u64, ttl_secs: u64, stale_tti_secs: u64, breaker_secs: u64) -> config.Config {
+    config.Config {
+        remnawave_url: "http://127.0.0.1:3000",
+        remnawave_token: "",
+        listen_ip: 0x7f000001u32,
+        listen_port: 4000u16,
+        listen_raw: "127.0.0.1:4000",
+        trusted_proxies: [],
+        log_level: "info",
+        expose_json: true,
+        injectors_file: "",
+        subpage_config_uuid: "",
+        page_template_file: "",
+        page_title: "Subscription",
+        tv_base_url: "https://check.happ.su/sendtv",
+        xray_bin: "/usr/local/bin/xray",
+        metrics_listen_raw: "",
+        metrics_listen_ip: 0u32,
+        metrics_listen_port: 0u16,
+        sub_cache_max_bytes: max_bytes,
+        sub_cache_ttl_secs: ttl_secs,
+        sub_cache_stale_tti_secs: stale_tti_secs,
+        sub_cache_breaker_secs: breaker_secs,
+    }
+}
+
+test "parse_byte_size_units" {
+    assert config.parse_byte_size("0", 123u64) == 0u64
+    assert config.parse_byte_size("512", 0u64) == 512u64
+    assert config.parse_byte_size("64K", 0u64) == 65_536u64
+    assert config.parse_byte_size("256MB", 0u64) == 268_435_456u64
+    assert config.parse_byte_size("2g", 0u64) == 2_147_483_648u64
+    assert config.parse_byte_size("", 99u64) == 99u64
+    assert config.parse_byte_size("bad", 99u64) == 99u64
+}
+
+test "sub_cache_key_normalization_and_hwid" {
+    let k1 = build_sub_cache_key("abc", false, "Happ/3.0.1 (iOS 18.2)", "*/*", [])
+    let k2 = build_sub_cache_key("abc", false, "Happ/3.1.0 (Android 15)", "application/json", [])
+    assert k1 == k2
+
+    let k_mihomo = build_sub_cache_key("abc", false, "FlClashX/1.0", "*/*", [])
+    assert k_mihomo != k1
+
+    let k_xj = build_sub_cache_key("abc", true, "Happ/3.0.1", "*/*", [])
+    assert k_xj != k1
+
+    let hwid_a: Vec<(str, str)> = [("x-hwid", "device-aaa")]
+    let hwid_b: Vec<(str, str)> = [("x-hwid", "device-bbb")]
+    let ka = build_sub_cache_key("abc", false, "Happ/3.0.1", "*/*", hwid_a.view_of())
+    let kb = build_sub_cache_key("abc", false, "Happ/3.0.1", "*/*", hwid_b.view_of())
+    assert ka != kb
+    assert ka != k1
+
+    let u1 = build_sub_cache_key("abc", false, "CustomClientA/1.0", "*/*", [])
+    let u2 = build_sub_cache_key("abc", false, "CustomClientB/1.0", "*/*", [])
+    assert u1 != u2
+}
+
+test "sub_cache_fixed_soft_ttl_and_sliding_hard_tti" {
+    let cfg = test_cache_cfg(1_048_576u64, 60u64, 300u64, 10u64)
+    let sc = SubCache.new(cfg) catch { _ => { assert false; return () } }
+    defer SubCache.close(move sc)
+
+    let sec = 1_000_000_000u64
+    let t0 = 1_000u64 * sec
+    let body = std.bytes.of_str("proxies:\n  - name: test-node\n    type: vless\n")
+    sc.put("k1", "text/yaml", "profile-title: test\r\n", body.view_of(), t0)
+
+    assert sc.lookup("k1", t0 + 30u64 * sec) is .Fresh(_)
+    assert sc.lookup("k1", t0 + 59u64 * sec) is .Fresh(_)
+    assert sc.lookup("k1", t0 + 61u64 * sec) is .Stale(_)
+
+    assert sc.lookup("k1", t0 + 200u64 * sec) is .Stale(_)
+    assert sc.lookup("k1", t0 + 450u64 * sec) is .Stale(_)
+    assert sc.lookup("k1", t0 + 800u64 * sec) is .Miss
+}
+
+test "sub_cache_gzip_roundtrip_and_zero_copy" {
+    let cfg = test_cache_cfg(1_048_576u64, 60u64, 3600u64, 10u64)
+    let sc = SubCache.new(cfg) catch { _ => { assert false; return () } }
+    defer SubCache.close(move sc)
+
+    let raw_text = "[{\"remarks\":\"test-profile\",\"outbounds\":[{\"tag\":\"proxy\",\"protocol\":\"vless\"}]}]"
+    let raw_bytes = std.bytes.of_str(raw_text)
+    let t0 = 10_000_000_000u64
+    sc.put("happ1", "application/json", "subscription-userinfo: upload=1\r\n", raw_bytes.view_of(), t0)
+
+    let .Fresh(e1) = sc.lookup("happ1", t0 + 1u64) else {
+        assert false
+        return ()
+    }
+    let resp_gz = build_cached_response(move e1, false, true, "HIT")
+    assert resp_gz.status == 200u16
+    assert resp_gz.headers.contains("Content-Encoding: gzip")
+    assert resp_gz.headers.contains("X-Pulse-Cache: HIT")
+    if resp_gz.body is http.Body.Bytes(gz_bytes) {
+        let dec = std.compress.gzip.decompress(gz_bytes.view_of(), 1_048_576u64) catch { _ => { assert false; return () } }
+        let dec_str = std.text.from_utf8_slice(dec.view_of()) catch { _ => { assert false; return () } }
+        assert dec_str == raw_text
+    } else {
+        assert false
+    }
+
+    let .Fresh(e2) = sc.lookup("happ1", t0 + 2u64) else {
+        assert false
+        return ()
+    }
+    let resp_plain = build_cached_response(move e2, false, false, "STALE")
+    assert !resp_plain.headers.contains("Content-Encoding: gzip")
+    assert resp_plain.headers.contains("X-Pulse-Cache: STALE")
+    if resp_plain.body is http.Body.Bytes(plain_bytes) {
+        let plain_str = std.text.from_utf8_slice(plain_bytes.view_of()) catch { _ => { assert false; return () } }
+        assert plain_str == raw_text
+    } else {
+        assert false
+    }
+}
+
+test "sub_cache_breaker_and_remove" {
+    let cfg = test_cache_cfg(1_048_576u64, 60u64, 3600u64, 10u64)
+    let sc = SubCache.new(cfg) catch { _ => { assert false; return () } }
+    defer SubCache.close(move sc)
+
+    let sec = 1_000_000_000u64
+    let t0 = 100u64 * sec
+    assert !sc.is_breaker_open(t0)
+    sc.trip_breaker(t0)
+    assert sc.is_breaker_open(t0 + 5u64 * sec)
+    assert !sc.is_breaker_open(t0 + 11u64 * sec)
+    sc.trip_breaker(t0 + 11u64 * sec)
+    assert sc.is_breaker_open(t0 + 15u64 * sec)
+    sc.reset_breaker()
+    assert !sc.is_breaker_open(t0 + 15u64 * sec)
+
+    let body = std.bytes.of_str("vless://test")
+    sc.put("revoked", "text/plain", "", body.view_of(), t0)
+    assert sc.lookup("revoked", t0 + sec) is .Fresh(_)
+    sc.remove("revoked", t0 + 2u64 * sec)
+    assert sc.lookup("revoked", t0 + 3u64 * sec) is .Miss
+}

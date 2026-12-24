@@ -1,0 +1,37 @@
+namespace netutil;
+
+test "netutil_cidr_and_client_ip" {
+    let trusted = parse_cidr_list("127.0.0.0/8,::1/128,10.0.0.0/8")
+    assert trusted.len() == 3u64
+    let ip1 = resolve_client_ip(.Some("203.0.113.5"), .Some("198.51.100.7, 127.0.0.1"), trusted.view_of())
+    assert ip1 == "198.51.100.7"
+    let ip2 = resolve_client_ip(.Some("203.0.113.5"), .None, trusted.view_of())
+    assert ip2 == "203.0.113.5"
+    let k1 = rate_limit_key("2001:db8:abcd:1234::1")
+    let k2 = rate_limit_key("2001:db8:abcd:1234:ffff:ffff:ffff:ffff")
+    let k3 = rate_limit_key("2001:db8:abcd:5678::1")
+    assert k1 == k2
+    assert k1 != k3
+    assert is_valid_path_param("abc-123_XYZ", 64u64)
+    assert !is_valid_path_param("../etc/passwd", 64u64)
+    assert !is_valid_path_param("", 64u64)
+}
+
+test "proxy_url_parser_and_happ_headers" {
+    provide { std.sys.Host } {
+        let ep1 = parse_proxy_url("socks5h://user:p%40ss@127.0.0.1:1080")?
+        assert ep1.scheme is ProxyScheme.Socks5
+        assert ep1.username == "user"
+        assert ep1.password == "p@ss"
+        assert ep1.port == 1080u16
+
+        let ep2 = parse_proxy_url("http://proxy.internal:8080")?
+        assert ep2.scheme is ProxyScheme.Http
+        assert ep2.host == "proxy.internal"
+        assert ep2.port == 8080u16
+
+        assert !is_happ_only_header("routing", "incy://routing/abc")
+        assert is_happ_only_header("routing", "happ://routing/off")
+        assert is_happ_only_header("color-profile", "dark")
+    }
+}

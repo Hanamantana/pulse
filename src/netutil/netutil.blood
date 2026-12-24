@@ -1,0 +1,565 @@
+namespace netutil;
+
+pub fn secure_map_new<V>() -> std.SecureMap<str, V> needs { std.sys.Random } {
+    std.SecureMap.new<str, V>() catch {
+        _ => std.SecureMap.with_key<str, V>(std.crypto.SipKey.from_bytes([
+            0x9eu8, 0x37u8, 0x79u8, 0xb9u8, 0x7fu8, 0x4au8, 0x7cu8, 0x15u8,
+            0xbfu8, 0x58u8, 0x47u8, 0x6du8, 0x1cu8, 0xe4u8, 0xe5u8, 0xb9u8,
+        ]))
+    }
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let b = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        let c = raw[i]
+        if c >= 'A' && c <= 'Z' {
+            b.push_byte(c + 32u8)
+        } else {
+            b.push_byte(c)
+        }
+    }
+    b.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn ascii_eq_ignore_case(a: str, b: str) -> bool {
+    let ra = std.bytes.of_str(a)
+    let rb = std.bytes.of_str(b)
+    if ra.len() != rb.len() {
+        return false
+    }
+    for i in 0u64..ra.len() {
+        let ca = if ra[i] >= 'A' && ra[i] <= 'Z' { ra[i] + 32u8 } else { ra[i] }
+        let cb = if rb[i] >= 'A' && rb[i] <= 'Z' { rb[i] + 32u8 } else { rb[i] }
+        if ca != cb {
+            return false
+        }
+    }
+    true
+}
+
+pub fn contains_ascii_ci(haystack: str, needle: str) -> bool {
+    let hb = std.bytes.of_str(haystack)
+    let nb = std.bytes.of_str(needle)
+    let nlen = nb.len()
+    if nlen == 0u64 {
+        return true
+    }
+    let hlen = hb.len()
+    if hlen < nlen {
+        return false
+    }
+    let first = if nb[0u64] >= 'A' && nb[0u64] <= 'Z' { nb[0u64] + 32u8 } else { nb[0u64] }
+    let limit = hlen - nlen + 1u64
+    for i in 0u64..limit {
+        let hc = if hb[i] >= 'A' && hb[i] <= 'Z' { hb[i] + 32u8 } else { hb[i] }
+        if hc != first {
+            continue
+        }
+        let ok = true
+        for j in 1u64..nlen {
+            let a = if hb[i + j] >= 'A' && hb[i + j] <= 'Z' { hb[i + j] + 32u8 } else { hb[i + j] }
+            let b = if nb[j] >= 'A' && nb[j] <= 'Z' { nb[j] + 32u8 } else { nb[j] }
+            if a != b {
+                ok = false
+                break
+            }
+        }
+        if ok {
+            return true
+        }
+    }
+    false
+}
+
+pub fn is_valid_path_param(s: str, max_len: u64) -> bool {
+    let raw = std.bytes.of_str(s)
+    if raw.len() == 0u64 || raw.len() > max_len {
+        return false
+    }
+    for i in 0u64..raw.len() {
+        let c = raw[i]
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+pub fn percent_decode(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let c = raw[i]
+        if c == '%' && i + 2u64 < raw.len() {
+            if hex_nibble(raw[i + 1u64]) is .Some(hi) {
+                if hex_nibble(raw[i + 2u64]) is .Some(lo) {
+                    out.push_byte((hi << 4u8) | lo)
+                    i += 3u64
+                    continue
+                }
+            }
+        }
+        out.push_byte(c)
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn query_decode(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let c = raw[i]
+        if c == '+' {
+            out.push_byte(' ')
+            i += 1u64
+            continue
+        }
+        if c == '%' && i + 2u64 < raw.len() {
+            if hex_nibble(raw[i + 1u64]) is .Some(hi) {
+                if hex_nibble(raw[i + 2u64]) is .Some(lo) {
+                    out.push_byte((hi << 4u8) | lo)
+                    i += 3u64
+                    continue
+                }
+            }
+        }
+        out.push_byte(c)
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn hex_nibble(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' {
+        return .Some(c - '0')
+    }
+    if c >= 'a' && c <= 'f' {
+        return .Some(c - 'a' + 10u8)
+    }
+    if c >= 'A' && c <= 'F' {
+        return .Some(c - 'A' + 10u8)
+    }
+    .None
+}
+
+pub fn url_path_escape(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let hex = b"0123456789ABCDEF"
+    for i in 0u64..raw.len() {
+        let c = raw[i]
+        let unreserved = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~'
+        if unreserved {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex[(c >> 4u8).to_u64()])
+            out.push_byte(hex[(c & 0x0fu8).to_u64()])
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+@derive(Copy, std.Eq)
+pub enum IpAddr {
+    V4(u32),
+    V6([u8; 16]),
+}
+
+@derive(Copy, std.Eq)
+pub struct Cidr {
+    pub addr: IpAddr,
+    pub prefix: u8,
+}
+
+pub fn parse_ipv4(s: str) -> Option<u32> {
+    let raw = std.bytes.of_str(s)
+    if raw.len() == 0u64 || raw.len() > 15u64 {
+        return .None
+    }
+    let acc: u32 = 0u32
+    let part: u32 = 0u32
+    let digits: u64 = 0u64
+    let dots: u64 = 0u64
+    for i in 0u64..raw.len() {
+        let c = raw[i]
+        if c == '.' {
+            if digits == 0u64 || dots >= 3u64 || part > 255u32 {
+                return .None
+            }
+            acc = (acc << 8u32) | part
+            part = 0u32
+            digits = 0u64
+            dots += 1u64
+        } else if c >= '0' && c <= '9' {
+            if digits > 0u64 && part == 0u32 {
+                return .None
+            }
+            part = part * 10u32 + (c - '0').to_u32()
+            if part > 255u32 {
+                return .None
+            }
+            digits += 1u64
+        } else {
+            return .None
+        }
+    }
+    if dots != 3u64 || digits == 0u64 || part > 255u32 {
+        return .None
+    }
+    .Some((acc << 8u32) | part)
+}
+
+pub fn parse_ipv6(s: str) -> Option<[u8; 16]> {
+    let raw = std.bytes.of_str(s)
+    if raw.len() < 2u64 || raw.len() > 45u64 {
+        return .None
+    }
+    let start: u64 = 0u64
+    let end: u64 = raw.len()
+    if raw[0u64] == '[' && raw[end - 1u64] == ']' {
+        start = 1u64
+        end -= 1u64
+    }
+    for i in start..end {
+        if raw[i] == '%' {
+            end = i
+            break
+        }
+    }
+    let slice = raw.view_of()[start..end]
+    if slice.len < 2u64 {
+        return .None
+    }
+
+    let groups: Vec<u16> = []
+    let dbl_idx: Option<u64> = .None
+    let i: u64 = 0u64
+
+    if slice[0u64] == ':' {
+        if slice[1u64] != ':' {
+            return .None
+        }
+        dbl_idx = .Some(0u64)
+        i = 2u64
+    }
+
+    while i < slice.len {
+        if groups.len() >= 8u64 {
+            return .None
+        }
+        let seg_start = i
+        let has_dot = false
+        while i < slice.len && slice[i] != ':' {
+            if slice[i] == '.' {
+                has_dot = true
+            }
+            i += 1u64
+        }
+        if has_dot {
+            if i != slice.len {
+                return .None
+            }
+            let v4s = std.text.from_utf8_slice(slice[seg_start..i]) catch { std.Malformed { .. } => return .None }
+            let .Some(v4) = parse_ipv4(v4s) else { return .None }
+            if groups.len() + 2u64 > 8u64 {
+                return .None
+            }
+            groups.push(((v4 >> 16u32) & 0xffffu32).to_u16())
+            groups.push((v4 & 0xffffu32).to_u16())
+            break
+        }
+        let seg_len = i - seg_start
+        if seg_len == 0u64 || seg_len > 4u64 {
+            return .None
+        }
+        let val: u16 = 0u16
+        for k in seg_start..i {
+            let .Some(nib) = hex_nibble(slice[k]) else { return .None }
+            val = (val << 4u16) | nib.to_u16()
+        }
+        groups.push(val)
+
+        if i < slice.len {
+            i += 1u64
+            if i == slice.len {
+                return .None
+            }
+            if slice[i] == ':' {
+                if dbl_idx.is_some() {
+                    return .None
+                }
+                dbl_idx = .Some(groups.len())
+                i += 1u64
+            }
+        }
+    }
+
+    let out: [u8; 16] = [0u8; 16]
+    if dbl_idx is .Some(pos) {
+        if groups.len() >= 8u64 {
+            return .None
+        }
+        let zeros = 8u64 - groups.len()
+        for g in 0u64..pos {
+            out[g * 2u64] = (groups[g] >> 8u16).to_u8()
+            out[g * 2u64 + 1u64] = (groups[g] & 0xffu16).to_u8()
+        }
+        for g in pos..groups.len() {
+            let dst = g + zeros
+            out[dst * 2u64] = (groups[g] >> 8u16).to_u8()
+            out[dst * 2u64 + 1u64] = (groups[g] & 0xffu16).to_u8()
+        }
+    } else {
+        if groups.len() != 8u64 {
+            return .None
+        }
+        for g in 0u64..8u64 {
+            out[g * 2u64] = (groups[g] >> 8u16).to_u8()
+            out[g * 2u64 + 1u64] = (groups[g] & 0xffu16).to_u8()
+        }
+    }
+    .Some(out)
+}
+
+pub fn parse_ip(s: str) -> Option<IpAddr> {
+    let t = s.trim()
+    if parse_ipv4(t) is .Some(v4) {
+        return .Some(IpAddr.V4(v4))
+    }
+    if parse_ipv6(t) is .Some(v6) {
+        let is_mapped = v6[0] == 0u8 && v6[1] == 0u8 && v6[2] == 0u8 && v6[3] == 0u8 &&
+            v6[4] == 0u8 && v6[5] == 0u8 && v6[6] == 0u8 && v6[7] == 0u8 &&
+            v6[8] == 0u8 && v6[9] == 0u8 && v6[10] == 0xffu8 && v6[11] == 0xffu8
+        if is_mapped {
+            let v4 = (v6[12].to_u32() << 24u32) | (v6[13].to_u32() << 16u32) | (v6[14].to_u32() << 8u32) | v6[15].to_u32()
+            return .Some(IpAddr.V4(v4))
+        }
+        return .Some(IpAddr.V6(v6))
+    }
+    .None
+}
+
+pub fn parse_cidr(s: str) -> Option<Cidr> {
+    let t = s.trim()
+    if t.is_empty() {
+        return .None
+    }
+    let slash = t.find("/") catch {
+        NotFound { .. } => {
+            if parse_ip(t) is .Some(ip) {
+                let pfx: u8 = match ip {
+                    .V4(_) => 32u8,
+                    .V6(_) => 128u8,
+                }
+                return .Some(Cidr { addr: ip, prefix: pfx })
+            }
+            return .None
+        }
+    }
+    let raw = std.bytes.of_str(t)
+    let ip_s = std.text.from_utf8_slice(raw.view_of()[0u64..slash]) catch { std.Malformed { .. } => return .None }
+    let pfx_s = std.text.from_utf8_slice(raw.view_of()[slash + 1u64..raw.len()]) catch { std.Malformed { .. } => return .None }
+    let pfx_u64 = std.num.parse_u64(pfx_s) catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    let .Some(ip) = parse_ip(ip_s) else { return .None }
+    let max_pfx: u64 = match ip {
+        .V4(_) => 32u64,
+        .V6(_) => 128u64,
+    }
+    if pfx_u64 > max_pfx {
+        return .None
+    }
+    .Some(Cidr { addr: ip, prefix: pfx_u64.to_u8() })
+}
+
+pub fn parse_cidr_list(csv: str) -> Vec<Cidr> {
+    let out: Vec<Cidr> = []
+    for part in csv.split(",") {
+        if parse_cidr(part) is .Some(c) {
+            out.push(c)
+        }
+    }
+    out
+}
+
+pub fn cidr_contains(c: Cidr, ip: IpAddr) -> bool {
+    match (c.addr, ip) {
+        (.V4(net), .V4(addr)) => {
+            if c.prefix == 0u8 {
+                return true
+            }
+            if c.prefix >= 32u8 {
+                return net == addr
+            }
+            let shift = 32u32 - c.prefix.to_u32()
+            let mask = 0xffffffffu32 << shift
+            (net & mask) == (addr & mask)
+        },
+        (.V6(net), .V6(addr)) => {
+            let full_bytes = (c.prefix / 8u8).to_u64()
+            let rem_bits = c.prefix % 8u8
+            for i in 0u64..full_bytes {
+                if net[i] != addr[i] {
+                    return false
+                }
+            }
+            if rem_bits > 0u8 && full_bytes < 16u64 {
+                let mask = (0xffu16 << (8u16 - rem_bits.to_u16())).to_u8()
+                if (net[full_bytes] & mask) != (addr[full_bytes] & mask) {
+                    return false
+                }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+pub fn cidrs_match(cidrs: [Cidr], ip: IpAddr) -> bool {
+    for c in cidrs {
+        if cidr_contains(c, ip) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn format_ip(ip: IpAddr) -> str {
+    match ip {
+        .V4(v) => {
+            let b = std.bytes.Bytes.with_capacity(16u64)
+            b.push_u64(((v >> 24u32) & 0xffu32).to_u64())
+            b.push_byte('.')
+            b.push_u64(((v >> 16u32) & 0xffu32).to_u64())
+            b.push_byte('.')
+            b.push_u64(((v >> 8u32) & 0xffu32).to_u64())
+            b.push_byte('.')
+            b.push_u64((v & 0xffu32).to_u64())
+            b.to_str() catch { std.Malformed { .. } => "" }
+        },
+        .V6(v) => {
+            let b = std.bytes.Bytes.with_capacity(40u64)
+            for i in 0u64..8u64 {
+                if i > 0u64 {
+                    b.push_byte(':')
+                }
+                let word = (v[i * 2u64].to_u64() << 8u64) | v[i * 2u64 + 1u64].to_u64()
+                b.push_hex(word, 1u64, std.enc.Case.Lower)
+            }
+            b.to_str() catch { std.Malformed { .. } => "" }
+        },
+    }
+}
+
+/// Extract bare client IP from X-Real-IP / X-Forwarded-For (never True-Client-IP).
+/// Walks X-Forwarded-For right-to-left skipping trusted proxies.
+pub fn resolve_client_ip(x_real_ip: Option<str>, xff: Option<str>, trusted: [Cidr]) -> str {
+    if xff is .Some(raw_xff) {
+        let parts = raw_xff.split(",")
+        let i = parts.len()
+        while i > 0u64 {
+            i -= 1u64
+            let cand = parts[i].trim()
+            if parse_ip(cand) is .Some(ip) {
+                if !cidrs_match(trusted, ip) {
+                    return format_ip(ip)
+                }
+            }
+        }
+        for p in parts {
+            if parse_ip(p.trim()) is .Some(ip) {
+                return format_ip(ip)
+            }
+        }
+    }
+    if x_real_ip is .Some(xr) {
+        if parse_ip(xr.trim()) is .Some(ip) {
+            return format_ip(ip)
+        }
+    }
+    ""
+}
+
+/// Rate-limit key grouping IPv6 clients by /64.
+pub fn rate_limit_key(ip_str: str) -> str {
+    let .Some(ip) = parse_ip(ip_str) else { return ip_str.clone() }
+    match ip {
+        .V4(_) => format_ip(ip),
+        .V6(v) => {
+            let masked: [u8; 16] = [
+                v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7],
+                0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+            ]
+            format_ip(IpAddr.V6(masked))
+        },
+    }
+}
+
+pub fn parse_host_port(hp: str) -> Option<(str, u16)> {
+    let raw = std.bytes.of_str(hp)
+    if raw.len() == 0u64 {
+        return .None
+    }
+    if raw[0u64] == '[' {
+        let close: Option<u64> = .None
+        for i in 1u64..raw.len() {
+            if raw[i] == ']' {
+                close = .Some(i)
+                break
+            }
+        }
+        let .Some(cidx) = close else { return .None }
+        if cidx + 2u64 > raw.len() || raw[cidx + 1u64] != ':' {
+            return .None
+        }
+        let host = std.text.from_utf8_slice(raw.view_of()[1u64..cidx]) catch { std.Malformed { .. } => return .None }
+        let pstr = std.text.from_utf8_slice(raw.view_of()[cidx + 2u64..raw.len()]) catch { std.Malformed { .. } => return .None }
+        let p = std.num.parse_u64(pstr) catch {
+            std.Malformed { .. } => return .None,
+            std.Overflow { .. } => return .None,
+        }
+        if p == 0u64 || p > 65535u64 {
+            return .None
+        }
+        return .Some((host, p.to_u16()))
+    }
+    let colon: Option<u64> = .None
+    let i = raw.len()
+    while i > 0u64 {
+        i -= 1u64
+        if raw[i] == ':' {
+            colon = .Some(i)
+            break
+        }
+    }
+    let .Some(cidx) = colon else { return .None }
+    let host = std.text.from_utf8_slice(raw.view_of()[0u64..cidx]) catch { std.Malformed { .. } => return .None }
+    let pstr = std.text.from_utf8_slice(raw.view_of()[cidx + 1u64..raw.len()]) catch { std.Malformed { .. } => return .None }
+    let p = std.num.parse_u64(pstr) catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    if host.is_empty() || p == 0u64 || p > 65535u64 {
+        return .None
+    }
+    .Some((host, p.to_u16()))
+}
+
+pub fn is_happ_only_header(name: str, val: str) -> bool {
+    if ascii_eq_ignore_case(name, "routing") {
+        return !contains_ascii_ci(val, "://routing/") || contains_ascii_ci(val, "happ://")
+    }
+    ascii_eq_ignore_case(name, "color-profile")
+        || ascii_eq_ignore_case(name, "subscriptions-collapse")
+        || ascii_eq_ignore_case(name, "providerid")
+        || ascii_eq_ignore_case(name, "ping-result")
+}

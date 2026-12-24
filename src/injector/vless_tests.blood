@@ -1,0 +1,29 @@
+namespace injector;
+
+test "vless_parse_and_filter" {
+    let uri = "vless://11111111-2222-3333-4444-555555555555@185.86.145.118:443?type=tcp&security=reality&pbk=z9dOqH2pEKYk8V7opl4npiUUSXzj6yRHDYj9Xl95znY&fp=chrome&sni=www.apple.com&sid=b99e82f6d99f6e&flow=xtls-rprx-vision#Test"
+    let .Some(node) = parse_vless_uri(uri, "proxy-1") else { assert false }
+    assert node.address == "185.86.145.118"
+    assert node.port == 443u16
+    assert node.security == "reality"
+    assert node.flow == "xtls-rprx-vision"
+    let bad = "vless://11111111-2222-3333-4444-555555555555@0.0.0.0:443?type=tcp&security=none#Notice"
+    assert parse_vless_uri(bad, "proxy-2").is_none()
+    let ws = "vless://11111111-2222-3333-4444-555555555555@185.86.145.118:443?type=ws&security=tls#WS"
+    let .Some(ws_node) = parse_vless_uri(ws, "proxy-3") else { assert false }
+    let ex: Vec<str> = ["xhttp", "ws"]
+    assert !node_matches_filters(ws_node, ex.view_of(), [])
+    assert node_matches_filters(node, ex.view_of(), [])
+}
+
+test "checker_filter" {
+    provide { std.sys.Host } {
+        let snap = parse_checker_proxies(std.bytes.of_str("{\"proxies\":[{\"address\":\"1.2.3.4\",\"port\":443,\"online\":true},{\"address\":\"5.6.7.8\",\"port\":443,\"online\":false}]}").view_of())?
+        let .Some(n1) = parse_vless_uri("vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443?type=tcp&security=tls#N1", "proxy-1") else { assert false }
+        let .Some(n2) = parse_vless_uri("vless://11111111-2222-3333-4444-555555555555@5.6.7.8:443?type=tcp&security=tls#N2", "proxy-2") else { assert false }
+        let nodes: Vec<VlessNode> = [n1, n2]
+        let filtered = filter_nodes_fail_open(nodes.view_of(), snap)
+        assert filtered.len() == 1u64
+        assert filtered[0u64].address == "1.2.3.4"
+    }
+}

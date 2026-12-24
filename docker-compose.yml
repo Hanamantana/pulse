@@ -1,0 +1,31 @@
+services:
+  pulse:
+    image: ghcr.io/hanamantana/pulse:1.0
+    container_name: pulse
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      LISTEN_ADDR: 0.0.0.0:4000
+      # Uncomment if using injectors.yaml:
+      # INJECTORS_FILE: /app/config/injectors.yaml
+      # Uncomment if using a custom HTML subscription page:
+      # PAGE_TEMPLATE_FILE: /app/config/page.html
+    ports:
+      - "127.0.0.1:4000:4000"
+    volumes:
+      # Optional config mounts (uncomment as needed):
+      # - ./injectors.yaml:/app/config/injectors.yaml:ro
+      # - ./page.html:/app/config/page.html:ro
+      []
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+        compress: "true"

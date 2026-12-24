@@ -1,0 +1,50 @@
+# Optional systemd unit for running pulse natively without Docker.
+#
+# Quick install:
+#   sudo useradd --system --no-create-home --shell /usr/sbin/nologin pulse
+#   sudo install -m 0755 pulse /usr/local/bin/pulse
+#   sudo install -d -o root -g pulse -m 0750 /etc/pulse /etc/pulse/templates
+#   sudo install -o root -g pulse -m 0640 deploy/.env.example /etc/pulse/pulse.env
+#   sudo install -o root -g pulse -m 0644 deploy/injectors.yaml.example /etc/pulse/injectors.yaml
+#   sudo install -o root -g pulse -m 0644 templates/allowed_subnets.txt /etc/pulse/templates/allowed_subnets.txt
+#   sudo install -m 0644 deploy/pulse.service /etc/systemd/system/pulse.service
+#   sudo systemctl daemon-reload && sudo systemctl enable --now pulse
+
+[Unit]
+Description=pulse — Remnawave Subscription Proxy
+Documentation=https://github.com/Hanamantana/pulse
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pulse
+Group=pulse
+WorkingDirectory=/etc/pulse
+EnvironmentFile=/etc/pulse/pulse.env
+ExecStart=/usr/local/bin/pulse
+Restart=on-failure
+RestartSec=2s
+TimeoutStopSec=10s
+LimitNOFILE=65536
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadOnlyPaths=/etc/pulse
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

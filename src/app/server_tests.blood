@@ -1,0 +1,9 @@
+namespace app;
+
+test "is_browser_request_detection" {
+    assert is_browser_request("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0) AppleWebKit/605.1.15", "text/html,application/xhtml+xml")
+    assert !is_browser_request("Happ/2.4.1", "text/html,*/*")
+    assert !is_browser_request("INCY/1.0", "text/html,*/*")
+    assert !is_browser_request("FlClashX/1.0", "text/html,*/*")
+    assert !is_browser_request("SFI/1.12", "text/html,*/*")
+}

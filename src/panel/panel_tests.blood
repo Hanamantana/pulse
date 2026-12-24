@@ -1,0 +1,38 @@
+namespace panel;
+
+test "parse_user_metadata_rwp_trust_and_linked_subs" {
+    provide { std.sys.Host } {
+        let raw1 = "{\"response\":{\"metadata\":{\"rwp_trust\":\"trusted\",\"rwp_trust_level\":3,\"linked_subs\":[10,20,10,99]}}}"
+        let m1 = parse_user_metadata_json(std.bytes.of_str(raw1).view_of(), 99i64)
+        assert m1.trust_code == "trusted"
+        assert m1.trust_level == 3i64
+        assert m1.ids.len() == 2u64
+        assert m1.ids[0u64] == 10i64
+        assert m1.ids[1u64] == 20i64
+
+        let raw2 = "{\"response\":{\"metadata\":{\"rwp_trust\":\"user\",\"rwp_trust_level\":2}}}"
+        let m2 = parse_user_metadata_json(std.bytes.of_str(raw2).view_of(), 42i64)
+        assert m2.trust_code == "user"
+        assert m2.trust_level == 2i64
+        assert m2.ids.len() == 0u64
+
+        let raw3 = "{\"response\":{\"metadata\":{\"rwp_customer_id\":\"abc\"}}}"
+        let m3 = parse_user_metadata_json(std.bytes.of_str(raw3).view_of(), 42i64)
+        assert m3.trust_code == ""
+        assert m3.trust_level == 0i64
+        assert m3.blocked_hwids.len() == 0u64
+    }
+}
+
+test "parse_user_metadata_blocked_hwids" {
+    provide { std.sys.Host } {
+        let raw = "{\"response\":{\"metadata\":{\"blocked_hwids\":[\"  AAA-111  \",{\"hwid\":\"BBB-222\",\"blocked_by\":\"admin\",\"model\":\"iPhone 15\"},{\"hwid\":\"aaa-111\",\"blocked_by\":\"user\"},{\"hwid\":\"\"},123]}}}"
+        let m = parse_user_metadata_json(std.bytes.of_str(raw).view_of(), 7i64)
+        assert m.blocked_hwids.len() == 2u64
+        assert is_hwid_blocked(m.blocked_hwids.view_of(), "aaa-111")
+        assert is_hwid_blocked(m.blocked_hwids.view_of(), "BBB-222")
+        assert is_hwid_blocked(m.blocked_hwids.view_of(), "  bbb-222 ")
+        assert !is_hwid_blocked(m.blocked_hwids.view_of(), "ccc-333")
+        assert !is_hwid_blocked(m.blocked_hwids.view_of(), "")
+    }
+}
