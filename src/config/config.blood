@@ -37,6 +37,7 @@ pub struct Config {
     pub trusted_proxies: Vec<netutil.Cidr>,
     pub log_level: str,
     pub expose_json: bool,
+    pub merge_linked_subs: bool,
     pub injectors_file: str,
     pub subpage_config_uuid: str,
     pub page_template_file: str,
@@ -62,18 +63,22 @@ priv fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
     fallback.clone()
 }
 
-priv fn env_bool(name: str, fallback: bool) -> bool needs { std.sys.Env } {
-    let raw = netutil.ascii_lower(env_or(name, ""))
-    if raw.is_empty() {
+pub fn parse_bool(raw: str, fallback: bool) -> bool {
+    let s = netutil.ascii_lower(raw.trim())
+    if s.is_empty() {
         return fallback
     }
-    if raw == "true" || raw == "1" || raw == "yes" {
+    if s == "true" || s == "1" || s == "yes" {
         return true
     }
-    if raw == "false" || raw == "0" || raw == "no" {
+    if s == "false" || s == "0" || s == "no" {
         return false
     }
-    fallback.clone()
+    fallback
+}
+
+priv fn env_bool(name: str, fallback: bool) -> bool needs { std.sys.Env } {
+    parse_bool(env_or(name, ""), fallback)
 }
 
 priv fn env_u64(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
@@ -185,6 +190,7 @@ pub fn Config.from_env() -> Config needs { std.sys.Env } fails { ConfigError } {
 
     let log_level = netutil.ascii_lower(env_or("LOG_LEVEL", "info"))
     let expose_json = env_bool("EXPOSE_JSON", true)
+    let merge_linked_subs = env_bool("MERGE_LINKED_SUBS", true)
     let injectors_file = env_or("INJECTORS_FILE", "")
     let subpage_uuid = env_or("SUBPAGE_CONFIG_UUID", "")
     let page_tpl = env_or("PAGE_TEMPLATE_FILE", "")
@@ -214,6 +220,7 @@ pub fn Config.from_env() -> Config needs { std.sys.Env } fails { ConfigError } {
         trusted_proxies: trusted_proxies,
         log_level: log_level,
         expose_json: expose_json,
+        merge_linked_subs: merge_linked_subs,
         injectors_file: injectors_file,
         subpage_config_uuid: subpage_uuid,
         page_template_file: page_tpl,

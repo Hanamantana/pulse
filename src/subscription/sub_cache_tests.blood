@@ -10,6 +10,7 @@ priv fn test_cache_cfg(max_bytes: u64, ttl_secs: u64, stale_tti_secs: u64, break
         trusted_proxies: [],
         log_level: "info",
         expose_json: true,
+        merge_linked_subs: true,
         injectors_file: "",
         subpage_config_uuid: "",
         page_template_file: "",

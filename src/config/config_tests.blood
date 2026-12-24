@@ -1,0 +1,71 @@
+namespace config;
+
+priv layer MapEnv(entries: Vec<(str, str)>): std.sys.Env {
+    fn var(name: str) -> Option<str> {
+        for pair in entries {
+            if pair.0 == name {
+                return .Some(pair.1.clone())
+            }
+        }
+        .None
+    }
+    fn var_bytes(_name: str) -> Option<std.bytes.Bytes> {
+        .None
+    }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> {
+        []
+    }
+    fn arg(_i: u64) -> Option<str> {
+        .None
+    }
+    fn arg0_bytes() -> Option<std.bytes.Bytes> {
+        .None
+    }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> {
+        .None
+    }
+    fn hostname() -> str fails { std.sys.IoError } {
+        "localhost"
+    }
+}
+
+test "parse_bool_values" {
+    assert parse_bool("true", false)
+    assert parse_bool("TRUE", false)
+    assert parse_bool("1", false)
+    assert parse_bool("yes", false)
+    assert !parse_bool("false", true)
+    assert !parse_bool("FALSE", true)
+    assert !parse_bool("0", true)
+    assert !parse_bool("no", true)
+    assert parse_bool("", true)
+    assert !parse_bool("", false)
+    assert parse_bool("invalid", true)
+    assert !parse_bool("invalid", false)
+}
+
+test "config_from_env_merge_linked_subs" {
+    let base: Vec<(str, str)> = [("REMNAWAVE_URL", "https://panel.example.com")]
+    provide { MapEnv(base) } {
+        let cfg = Config.from_env() catch { _ => { assert false; return () } }
+        assert cfg.merge_linked_subs
+    }
+
+    let disabled: Vec<(str, str)> = [
+        ("REMNAWAVE_URL", "https://panel.example.com"),
+        ("MERGE_LINKED_SUBS", "false"),
+    ]
+    provide { MapEnv(disabled) } {
+        let cfg = Config.from_env() catch { _ => { assert false; return () } }
+        assert !cfg.merge_linked_subs
+    }
+
+    let enabled: Vec<(str, str)> = [
+        ("REMNAWAVE_URL", "https://panel.example.com"),
+        ("MERGE_LINKED_SUBS", "true"),
+    ]
+    provide { MapEnv(enabled) } {
+        let cfg = Config.from_env() catch { _ => { assert false; return () } }
+        assert cfg.merge_linked_subs
+    }
+}

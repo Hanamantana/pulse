@@ -247,47 +247,50 @@ pub fn deliver_subscription(
             )
         }
 
-        let access = if !cfg.remnawave_token.is_empty() {
+        let need_access = cfg.merge_linked_subs || needed_squads.len() > 0u64 || needs_trust
+        let access = if !cfg.remnawave_token.is_empty() && need_access {
             pcache.check_user_access(short_uuid, needed_squads.view_of(), needs_trust, now_ns)
         } else {
             panel.UserAccessInfo { matched_squads: [], trust_code: "", trust_level: 0i64, linked_ids: .None }
         }
 
-        if access.linked_ids is .Some(linked_ids) {
-            let child_bodies: Vec<Vec<u8>> = []
-            for cid in linked_ids {
-                if pcache.get_user_by_id(cfg, cid, now_ns) is .Some(cref) {
-                    if netutil.ascii_eq_ignore_case(cref.status, "ACTIVE") && !cref.short_uuid.is_empty() && cref.short_uuid != short_uuid {
-                        let cpath = if force_xray_json {
-                            "/api/sub/${netutil.url_path_escape(cref.short_uuid)}/v2ray-json"
-                        } else {
-                            "/api/sub/${netutil.url_path_escape(cref.short_uuid)}"
-                        }
-                        let cresp_opt: Option<panel.ForwardSubResp> = try {
-                            .Some(pcache.forward_subscription(cfg, panel.ForwardSubReq {
-                                path: cpath,
-                                method: http.Method.Get,
-                                user_agent: user_agent.clone(),
-                                accept: accept.clone(),
-                                client_ip: client_ip.clone(),
-                                hwid_headers: hwid_headers.clone(),
-                                strip_happ: !is_happ,
-                            }, now_ns)?)
-                        } catch {
-                            _ => .None
-                        }
-                        if cresp_opt is .Some(cr) {
-                            if cr.status == 200u16 && cr.body.len() > 0u64 {
-                                child_bodies.push(move cr.body)
+        if cfg.merge_linked_subs {
+            if access.linked_ids is .Some(linked_ids) {
+                let child_bodies: Vec<Vec<u8>> = []
+                for cid in linked_ids {
+                    if pcache.get_user_by_id(cfg, cid, now_ns) is .Some(cref) {
+                        if netutil.ascii_eq_ignore_case(cref.status, "ACTIVE") && !cref.short_uuid.is_empty() && cref.short_uuid != short_uuid {
+                            let cpath = if force_xray_json {
+                                "/api/sub/${netutil.url_path_escape(cref.short_uuid)}/v2ray-json"
+                            } else {
+                                "/api/sub/${netutil.url_path_escape(cref.short_uuid)}"
+                            }
+                            let cresp_opt: Option<panel.ForwardSubResp> = try {
+                                .Some(pcache.forward_subscription(cfg, panel.ForwardSubReq {
+                                    path: cpath,
+                                    method: http.Method.Get,
+                                    user_agent: user_agent.clone(),
+                                    accept: accept.clone(),
+                                    client_ip: client_ip.clone(),
+                                    hwid_headers: hwid_headers.clone(),
+                                    strip_happ: !is_happ,
+                                }, now_ns)?)
+                            } catch {
+                                _ => .None
+                            }
+                            if cresp_opt is .Some(cr) {
+                                if cr.status == 200u16 && cr.body.len() > 0u64 {
+                                    child_bodies.push(move cr.body)
+                                }
                             }
                         }
                     }
                 }
-            }
-            if child_bodies.len() > 0u64 {
-                let (merged, ch) = merge_linked_bodies(final_body.view_of(), child_bodies.view_of())
-                if ch {
-                    final_body = merged
+                if child_bodies.len() > 0u64 {
+                    let (merged, ch) = merge_linked_bodies(final_body.view_of(), child_bodies.view_of())
+                    if ch {
+                        final_body = merged
+                    }
                 }
             }
         }
