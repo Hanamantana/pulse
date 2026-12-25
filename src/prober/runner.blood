@@ -215,6 +215,7 @@ pub fn run_prober_loop(
     let has_cached_targets: bool = false
     let cached_raw_fp: u64 = 0u64
     let cached_targets: Vec<ProbeTarget> = []
+    let cached_payloads: Vec<Option<injector.SourcePayload>> = []
     let cached_topo_hash: u64 = 0u64
 
     loop {
@@ -235,6 +236,7 @@ pub fn run_prober_loop(
             has_cached_targets = false
             cached_raw_fp = 0u64
             cached_targets = []
+            cached_payloads = []
             cached_topo_hash = 0u64
             let empty_names: Vec<str> = []
             istore.prune_probe_results(empty_names.view_of())
@@ -280,20 +282,32 @@ pub fn run_prober_loop(
         }
         istore.prune_probe_results(active_names.view_of())
 
-        let raw_payloads_loaded: bool = false
-        let raw_payloads: Vec<Option<injector.SourcePayload>> = []
         if !has_cached_targets || raw_input_fp != cached_raw_fp {
+            let new_payloads: Vec<Option<injector.SourcePayload>> = []
+            let actual_fp: u64 = 14695981039346656037u64
+            actual_fp = mix_fp_str(actual_fp, if flatten_v26 { "v26:1|" } else { "v26:0|" })
             for src in builtin_sources {
+                actual_fp = mix_fp_str(actual_fp, src.name)
+                actual_fp = mix_fp_str(actual_fp, "|")
+                actual_fp = mix_fp_str(actual_fp, src.cache_key)
+                actual_fp = mix_fp_str(actual_fp, "|")
                 let raw_opt = istore.get_raw_source(src, now_ns)
                 match raw_opt {
-                    .Some(cs) => raw_payloads.push(.Some(cs.payload)),
-                    .None => raw_payloads.push(.None),
+                    .Some(cs) => {
+                        let fp = injector.fingerprint_source_payload(cs.payload)
+                        actual_fp = mix_fp_str(actual_fp, "1:${fp}\n")
+                        new_payloads.push(.Some(cs.payload))
+                    },
+                    .None => {
+                        actual_fp = mix_fp_str(actual_fp, "0:0\n")
+                        new_payloads.push(.None)
+                    },
                 }
             }
-            raw_payloads_loaded = true
-            cached_targets = build_probe_targets(builtin_sources.view_of(), raw_payloads.view_of(), flatten_v26)
+            cached_targets = build_probe_targets(builtin_sources.view_of(), new_payloads.view_of(), flatten_v26)
             cached_topo_hash = compute_topology_hash(cached_targets.view_of())
-            cached_raw_fp = raw_input_fp
+            cached_payloads = new_payloads
+            cached_raw_fp = actual_fp
             has_cached_targets = true
         }
         let topo_hash = cached_topo_hash
@@ -365,13 +379,10 @@ pub fn run_prober_loop(
                 continue
             }
 
-            let raw_payload_opt: Option<injector.SourcePayload> = if raw_payloads_loaded && si < raw_payloads.len() {
-                raw_payloads[si].clone()
+            let raw_payload_opt: Option<injector.SourcePayload> = if si < cached_payloads.len() {
+                cached_payloads[si].clone()
             } else {
-                match istore.get_raw_source(src, cur_ns) {
-                    .Some(cs) => .Some(cs.payload),
-                    .None => .None,
-                }
+                .None
             }
             let .Some(raw_payload) = raw_payload_opt else {
                 continue

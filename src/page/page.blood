@@ -3,6 +3,8 @@ namespace page;
 priv struct CachedTemplateEntry {
     pub path: str,
     pub modified_ns: i64,
+    pub changed_ns: i64,
+    pub inode: u64,
     pub len: u64,
     pub content: str,
     pub valid: bool,
@@ -17,6 +19,8 @@ pub fn PageTemplateCache.new() -> PageTemplateCache {
         inner: std.sync.Shared.new_mutex(CachedTemplateEntry {
             path: "",
             modified_ns: 0i64,
+            changed_ns: 0i64,
+            inode: 0u64,
             len: 0u64,
             content: "",
             valid: false,
@@ -35,7 +39,7 @@ pub fn PageTemplateCache.close(move c: PageTemplateCache) {
 }
 
 /// Returns the cached custom page template string, reloading from disk only when
-/// `(path, mtime, size)` changes. Returns `""` if the file cannot be read.
+/// `(path, mtime, ctime, inode, size)` changes. Returns `""` if the file cannot be read.
 pub fn PageTemplateCache.get(c: PageTemplateCache, path: str) -> str needs { std.sys.Fs } {
     if path.is_empty() {
         return ""
@@ -50,7 +54,13 @@ pub fn PageTemplateCache.get(c: PageTemplateCache, path: str) -> str needs { std
     }
 
     let hit: Option<str> = std.sync.Shared.with_mutex(c.inner) { mut entry =>
-        if entry.valid && entry.path == path && entry.modified_ns == st.modified.ns && entry.len == st.len {
+        if entry.valid
+            && entry.path == path
+            && entry.modified_ns == st.modified.ns
+            && entry.changed_ns == st.changed.ns
+            && entry.inode == st.inode
+            && entry.len == st.len
+        {
             .Some(entry.content.clone())
         } else {
             .None
@@ -65,6 +75,8 @@ pub fn PageTemplateCache.get(c: PageTemplateCache, path: str) -> str needs { std
         entry = CachedTemplateEntry {
             path: path.clone(),
             modified_ns: st.modified.ns,
+            changed_ns: st.changed.ns,
+            inode: st.inode,
             len: st.len,
             content: text.clone(),
             valid: true,

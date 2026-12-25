@@ -832,7 +832,17 @@ pub struct FileStatStamp {
     pub path: str,
     pub exists: bool,
     pub modified_ns: i64,
+    pub changed_ns: i64,
+    pub inode: u64,
     pub len: u64,
+}
+
+pub fn file_stamp_eq(a: FileStatStamp, b: FileStatStamp) -> bool {
+    a.exists == b.exists
+        && a.modified_ns == b.modified_ns
+        && a.changed_ns == b.changed_ns
+        && a.inode == b.inode
+        && a.len == b.len
 }
 
 pub fn stat_file_stamp(path: str) -> FileStatStamp needs { std.sys.Fs } {
@@ -846,12 +856,16 @@ pub fn stat_file_stamp(path: str) -> FileStatStamp needs { std.sys.Fs } {
             path: path.clone(),
             exists: true,
             modified_ns: st.modified.ns,
+            changed_ns: st.changed.ns,
+            inode: st.inode,
             len: st.len,
         },
         std.Result.Err(_) => FileStatStamp {
             path: path.clone(),
             exists: false,
             modified_ns: 0i64,
+            changed_ns: 0i64,
+            inode: 0u64,
             len: 0u64,
         },
     }
@@ -894,7 +908,7 @@ pub fn stat_watched_paths(paths: [str]) -> Vec<FileStatStamp> needs { std.sys.Fs
 pub fn stamps_unchanged(prev: [FileStatStamp]) -> bool needs { std.sys.Fs } {
     for s in prev {
         let cur = stat_file_stamp(s.path)
-        if cur.exists != s.exists || cur.modified_ns != s.modified_ns || cur.len != s.len {
+        if !file_stamp_eq(cur, s) {
             return false
         }
     }

@@ -37,9 +37,11 @@ test "remnawave_subpage_v1_config_parsing_and_render" {
 
 test "page_template_cache_stat_reload" {
     provide { std.sys.Host } {
-        let base_dir = "/work/tmp/pulse_page_tpl_test"
+        let base_dir = "/tmp/pulse_page_tpl_test_${std.sys.Clock.now()}"
         std.sys.Fs.make_dir_all(base_dir)?
+        defer { std.sys.Fs.remove_tree(base_dir) catch { _ => () } }
         let tpl_path = "${base_dir}/custom.html"
+        let tpl_tmp = "${base_dir}/custom.html.tmp"
 
         let v1 = "<html><body>{{TITLE}} v1</body></html>"
         std.sys.Fs.write(tpl_path, std.bytes.of_str(v1))?
@@ -51,11 +53,15 @@ test "page_template_cache_stat_reload" {
         assert cache.get(tpl_path) == v1
         assert cache.get(tpl_path) == v1
 
+        // Atomic rename with same-size content changes inode/ctime and must reload
+        let v1b = "<html><body>{{TITLE}} v9</body></html>"
+        std.sys.Fs.write(tpl_tmp, std.bytes.of_str(v1b))?
+        std.sys.Fs.rename(tpl_tmp, tpl_path)?
+        assert cache.get(tpl_path) == v1b
+
         // Update file with different content/size; cache must detect stat change and reload
         let v2 = "<html><body>{{TITLE}} version two updated</body></html>"
         std.sys.Fs.write(tpl_path, std.bytes.of_str(v2))?
         assert cache.get(tpl_path) == v2
-
-        std.sys.Fs.remove(tpl_path) catch { _ => () }
     }
 }

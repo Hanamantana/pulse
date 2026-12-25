@@ -215,25 +215,17 @@ priv fn test_injector_cfg(injectors_file: str) -> config.Config {
 
 test "spec_stat_guard_and_watched_paths" {
     provide { std.sys.Host } {
-        let base_dir = "/work/tmp/pulse_spec_stat_test"
+        let base_dir = "/tmp/pulse_spec_stat_test_${std.sys.Clock.now()}"
         std.sys.Fs.make_dir_all(base_dir)?
+        defer { std.sys.Fs.remove_tree(base_dir) catch { _ => () } }
         let feed_path = "${base_dir}/feed.txt"
+        let feed_tmp = "${base_dir}/feed.txt.tmp"
         let yaml_path = "${base_dir}/injectors.yaml"
 
         let feed_v1 = "trojan://pw1@10.1.1.1:443?sni=a.example.com#A\n"
         std.sys.Fs.write(feed_path, std.bytes.of_str(feed_v1))?
 
-        let yml = """
-sources:
-  local_feed:
-    type: uri_feed
-    file: /work/tmp/pulse_spec_stat_test/feed.txt
-    tag_prefix: lf
-hosts:
-  - name: "Anchor"
-    mode: replace_host
-    source: local_feed
-"""
+        let yml = "sources:\n  local_feed:\n    type: uri_feed\n    file: ${feed_path}\n    tag_prefix: lf\nhosts:\n  - name: \"Anchor\"\n    mode: replace_host\n    source: local_feed\n"
         std.sys.Fs.write(yaml_path, std.bytes.of_str(yml))?
 
         let spec = parse_injector_spec_bytes(std.bytes.of_str(yml).view_of())?
@@ -260,12 +252,30 @@ hosts:
         assert n1 == 1u64
         std.sync.Shared.release(move sh1)
 
-        // Modifying the referenced local uri_feed file invalidates the stat guard
-        let feed_v2 = "trojan://pw1@10.1.1.1:443?sni=a.example.com#A\ntrojan://pw2@10.2.2.2:443?sni=b.example.com#B\n"
-        std.sys.Fs.write(feed_path, std.bytes.of_str(feed_v2))?
+        // Atomic rename with same-size content changes inode/ctime and must invalidate the stat guard
+        let feed_same_len = "trojan://pw9@10.9.9.9:443?sni=z.example.com#Z\n"
+        std.sys.Fs.write(feed_tmp, std.bytes.of_str(feed_same_len))?
+        std.sys.Fs.rename(feed_tmp, feed_path)?
         assert !stamps_unchanged(stamps.view_of())
 
-        let sh2 = store.get_spec_shared(t0 + 6_000_000_000u64)
+        let sh_atomic = store.get_spec_shared(t0 + 6_000_000_000u64)
+        let u_atomic = std.sync.Shared.with(sh_atomic) { s =>
+            match s.find_source("local_feed") {
+                .Some(src) => match src.static_payload {
+                    .Some(p) => if p.uris.len() > 0u64 { p.uris[0u64].clone() } else { "" },
+                    .None => "",
+                },
+                .None => "",
+            }
+        }
+        assert u_atomic.contains("10.9.9.9")
+        std.sync.Shared.release(move sh_atomic)
+
+        // Modifying the referenced local uri_feed file with different length also invalidates
+        let feed_v2 = "trojan://pw1@10.1.1.1:443?sni=a.example.com#A\ntrojan://pw2@10.2.2.2:443?sni=b.example.com#B\n"
+        std.sys.Fs.write(feed_path, std.bytes.of_str(feed_v2))?
+
+        let sh2 = store.get_spec_shared(t0 + 12_000_000_000u64)
         let n2 = std.sync.Shared.with(sh2) { s =>
             match s.find_source("local_feed") {
                 .Some(src) => match src.static_payload {
@@ -277,9 +287,6 @@ hosts:
         }
         assert n2 == 2u64
         std.sync.Shared.release(move sh2)
-
-        std.sys.Fs.remove(feed_path) catch { _ => () }
-        std.sys.Fs.remove(yaml_path) catch { _ => () }
     }
 }
 

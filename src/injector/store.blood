@@ -56,6 +56,7 @@ priv struct CachedSpecState {
     pub spec: std.sync.Shared<InjectorSpec>,
     pub stamps: Vec<FileStatStamp>,
     pub last_checked_ns: u64,
+    pub reloading: bool,
 }
 
 pub struct InjectorStore {
@@ -69,9 +70,24 @@ pub struct InjectorStore {
 }
 
 pub fn InjectorStore.new(cfg: config.Config) -> InjectorStore needs { std.sys.Fs } fails { InjectorError } {
+    let pre_primary: Option<FileStatStamp> = if !cfg.injectors_file.is_empty() {
+        .Some(stat_file_stamp(cfg.injectors_file))
+    } else {
+        .None
+    }
     let initial = load_spec_from_config(cfg)?
     let watched = collect_spec_watched_paths(cfg.injectors_file, initial)
-    let initial_stamps = stat_watched_paths(watched.view_of())
+    let post_stamps = stat_watched_paths(watched.view_of())
+    let initial_stamps: Vec<FileStatStamp> = match pre_primary {
+        .Some(pre) => {
+            if post_stamps.len() > 0u64 && !file_stamp_eq(pre, post_stamps[0u64]) {
+                []
+            } else {
+                post_stamps
+            }
+        },
+        .None => post_stamps,
+    }
 
     let min_refresh_secs: u64 = 3600u64
     for s in initial.sources {
@@ -111,6 +127,7 @@ pub fn InjectorStore.new(cfg: config.Config) -> InjectorStore needs { std.sys.Fs
         spec: init_sh.share(),
         stamps: initial_stamps,
         last_checked_ns: 0u64,
+        reloading: false,
     })
     let empty_probes: Vec<ProbeSourceResult> = []
     InjectorStore {
@@ -297,9 +314,23 @@ pub fn filter_reorder_payload(raw: SourcePayload, keep_indices: [u64]) -> Source
     }
 }
 
+priv fn stamps_consistent_with_pre(pre_stamps: [FileStatStamp], post_stamps: [FileStatStamp]) -> bool {
+    for post in post_stamps {
+        for pre in pre_stamps {
+            if pre.path == post.path {
+                if !file_stamp_eq(pre, post) {
+                    return false
+                }
+                break
+            }
+        }
+    }
+    true
+}
+
 /// Returns the active InjectorSpec (stat-guarded 5s hot-reload when INJECTORS_FILE is set;
 /// skips disk read and YAML parsing when injectors_file and referenced local files are unchanged,
-/// and serves stale spec automatically if the file has a syntax error during editing).
+/// single-flights concurrent reloads, and serves stale spec automatically if the file has a syntax error during editing).
 pub fn InjectorStore.get_spec_shared(store: InjectorStore, now_ns: u64) -> std.sync.Shared<InjectorSpec> needs { std.sys.Fs } {
     if !store.has_file {
         return store.initial_spec.share()
@@ -307,9 +338,10 @@ pub fn InjectorStore.get_spec_shared(store: InjectorStore, now_ns: u64) -> std.s
 
     let (fast_sh, prev_stamps): (Option<std.sync.Shared<InjectorSpec>>, Vec<FileStatStamp>) =
         std.sync.Shared.with_mutex(store.spec_state) { mut st =>
-            if st.last_checked_ns > 0u64 && now_ns < st.last_checked_ns + SPEC_RELOAD_INTERVAL_NS {
+            if st.reloading || (st.last_checked_ns > 0u64 && now_ns < st.last_checked_ns + SPEC_RELOAD_INTERVAL_NS) {
                 (.Some(st.spec.share()), [])
             } else {
+                st.reloading = true
                 (.None, st.stamps.clone())
             }
         }
@@ -318,29 +350,54 @@ pub fn InjectorStore.get_spec_shared(store: InjectorStore, now_ns: u64) -> std.s
         .None => (),
     }
 
-    if stamps_unchanged(prev_stamps.view_of()) {
+    if prev_stamps.len() > 0u64 && stamps_unchanged(prev_stamps.view_of()) {
         return std.sync.Shared.with_mutex(store.spec_state) { mut st =>
             st.last_checked_ns = now_ns
+            st.reloading = false
             st.spec.share()
         }
     }
 
-    let loaded_res: Result<(InjectorSpec, Vec<FileStatStamp>), InjectorError> = std.sync.Shared.with(store.cfg) { c =>
+    let loaded_res: Result<(InjectorSpec, Vec<FileStatStamp>, bool), InjectorError> = std.sync.Shared.with(store.cfg) { c =>
+        let pre_paths: Vec<str> = []
+        if !c.injectors_file.is_empty() {
+            pre_paths.push(c.injectors_file.clone())
+        }
+        for ps in prev_stamps {
+            let seen = false
+            for p in pre_paths {
+                if p == ps.path {
+                    seen = true
+                    break
+                }
+            }
+            if !seen {
+                pre_paths.push(ps.path.clone())
+            }
+        }
+        let pre_stamps = stat_watched_paths(pre_paths.view_of())
         let loaded = load_spec_from_config(c) catch {
             e => return std.Result.Err(e)
         }
         let watched = collect_spec_watched_paths(c.injectors_file, loaded)
-        let new_stamps = stat_watched_paths(watched.view_of())
-        std.Result.Ok((loaded, new_stamps))
+        let post_stamps = stat_watched_paths(watched.view_of())
+        let clean = stamps_consistent_with_pre(pre_stamps.view_of(), post_stamps.view_of())
+        std.Result.Ok((loaded, post_stamps, clean))
     }
 
     match loaded_res {
-        std.Result.Ok((loaded, new_stamps)) => {
+        std.Result.Ok((loaded, new_stamps, clean)) => {
             let new_sh = std.sync.Shared.new(loaded)
             let ret_sh = new_sh.share()
             let old_sh = std.sync.Shared.with_mutex(store.spec_state) { mut st =>
-                st.stamps = new_stamps
-                st.last_checked_ns = now_ns
+                if clean {
+                    st.stamps = new_stamps
+                    st.last_checked_ns = now_ns
+                } else {
+                    st.stamps = []
+                    st.last_checked_ns = 0u64
+                }
+                st.reloading = false
                 std.mem.replace(mut st.spec, move new_sh)
             }
             std.sync.Shared.release(move old_sh)
@@ -349,6 +406,7 @@ pub fn InjectorStore.get_spec_shared(store: InjectorStore, now_ns: u64) -> std.s
         std.Result.Err(_) => {
             std.sync.Shared.with_mutex(store.spec_state) { mut st =>
                 st.last_checked_ns = now_ns
+                st.reloading = false
                 st.spec.share()
             }
         },
