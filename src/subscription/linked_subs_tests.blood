@@ -30,3 +30,26 @@ test "linked_subs_merge_all_formats" {
         assert dstr.contains("vless://b@2.2.2.2:443#B")
     }
 }
+
+test "linked_subs_merge_mihomo_direct_and_fallback" {
+    provide { std.sys.Host } {
+        // Direct match: proxy-group references primary proxy "n1"
+        let p_direct = codec.json_parse(std.bytes.of_str("{\"proxies\":[{\"name\":\"n1\",\"type\":\"vless\"}],\"proxy-groups\":[{\"name\":\"AUTO\",\"type\":\"url-test\",\"proxies\":[\"n1\"]},{\"name\":\"DIRECT_ONLY\",\"type\":\"select\",\"proxies\":[\"DIRECT\"]}]}").view_of())?
+        let l_doc = codec.json_parse(std.bytes.of_str("{\"proxies\":[{\"name\":\"n1\",\"type\":\"vless\"},{\"name\":\"n2\",\"type\":\"vless\"}]}").view_of())?
+        let ldocs: Vec<codec.JsonVal> = [l_doc]
+        let (m1, ch1) = merge_mihomo_linked(move p_direct, ldocs.view_of())
+        assert ch1
+        let s1 = codec.json_stringify_str(m1)
+        assert s1.contains("\"n1 (2)\"")
+        assert s1.contains("\"n2\"")
+        assert s1.contains("\"AUTO\",\"type\":\"url-test\",\"proxies\":[\"n1\",\"n1 (2)\",\"n2\"]")
+        assert s1.contains("\"DIRECT_ONLY\",\"type\":\"select\",\"proxies\":[\"DIRECT\"]")
+
+        // Fallback path: no group references primary proxies -> inserts into first select group
+        let p_fb = codec.json_parse(std.bytes.of_str("{\"proxies\":[{\"name\":\"n1\",\"type\":\"vless\"}],\"proxy-groups\":[{\"name\":\"OTHER\",\"type\":\"url-test\",\"proxies\":[\"DIRECT\"]},{\"name\":\"MAIN\",\"type\":\"select\",\"proxies\":[\"DIRECT\"]}]}").view_of())?
+        let (m2, ch2) = merge_mihomo_linked(move p_fb, ldocs.view_of())
+        assert ch2
+        let s2 = codec.json_stringify_str(m2)
+        assert s2.contains("\"MAIN\",\"type\":\"select\",\"proxies\":[\"DIRECT\",\"n1 (2)\",\"n2\"]")
+    }
+}

@@ -24,9 +24,15 @@ pub struct GeoDatFile {
     pub is_site: bool,
 }
 
+pub struct GeoCatCache {
+    pub lru: cache.Lru<str, u32>,
+    pub entries: Vec<Option<std.sync.Shared<Vec<str>>>>,
+    pub free: Vec<u32>,
+}
+
 pub struct GeoStore {
     pub files: cache.Loading<str, GeoDatFile, GeoError>,
-    pub cats: std.sync.Mutex<cache.Lru<str, Vec<str>>>,
+    pub cats: std.sync.Mutex<GeoCatCache>,
 }
 
 pub fn GeoStore.new() -> GeoStore fails { GeoError } {
@@ -42,23 +48,36 @@ pub fn GeoStore.new() -> GeoStore fails { GeoError } {
     let files = cache.Loading.new<str, GeoDatFile, GeoError>(fcfg) catch {
         _ => fail GeoError { message: "failed to init geo file cache" }
     }
-    let lru = cache.Lru.new<str, Vec<str>>(512u64) catch {
+    let lru = cache.Lru.new<str, u32>(512u64) catch {
         _ => {
             files.close()
             cache.Loading.release(move files)
             fail GeoError { message: "failed to init geo category cache" }
         }
     }
+    let entries: Vec<Option<std.sync.Shared<Vec<str>>>> = []
+    let free: Vec<u32> = []
     GeoStore {
         files: files,
-        cats: std.sync.Mutex.new(lru),
+        cats: std.sync.Mutex.new(GeoCatCache {
+            lru: lru,
+            entries: entries,
+            free: free,
+        }),
     }
 }
 
 pub fn GeoStore.close(move store: GeoStore) {
     store.files.close()
     cache.Loading.release(move store.files)
-    let _ = std.sync.Mutex.into_inner(move store.cats)
+    let cc = std.sync.Mutex.into_inner(move store.cats)
+    let GeoCatCache { entries, .. } = move cc
+    for entry_opt in move entries {
+        match move entry_opt {
+            .Some(sh) => std.sync.Shared.release(move sh),
+            .None => (),
+        }
+    }
 }
 
 priv fn proto_dat_opts() -> proto.Options {
@@ -410,27 +429,158 @@ pub fn GeoStore.fetch_dat(store: GeoStore, url: str, is_site: bool, now_ns: u64)
     }
 }
 
-pub fn GeoStore.lookup_category(store: GeoStore, url: str, file: GeoDatFile, cat_spec: str, is_site: bool) -> Option<Vec<str>> {
+pub fn GeoStore.lookup_category(store: GeoStore, url: str, file: GeoDatFile, cat_spec: str, is_site: bool) -> Option<std.sync.Shared<Vec<str>>> {
     let cache_key = "${url}\n${netutil.ascii_lower(cat_spec)}"
-    let cached: Option<Vec<str>> = std.sync.Mutex.with(store.cats) { lru =>
-        lru.get(cache_key.clone())
+    let cached: Option<std.sync.Shared<Vec<str>>> = std.sync.Mutex.with(store.cats) { mut cc =>
+        match cc.lru.get_str(cache_key) {
+            .Some(slot) => {
+                match cc.entries[slot.to_u64()] {
+                    .Some(sh) => .Some(std.sync.Shared.share(sh)),
+                    .None => .None,
+                }
+            },
+            .None => .None,
+        }
     }
-    if cached is .Some(v) {
-        return .Some(v)
+    match move cached {
+        .Some(sh) => return .Some(sh),
+        .None => (),
     }
     let decoded = if is_site {
         decode_geosite_category(file, cat_spec)
     } else {
         decode_geoip_category(file, cat_spec)
     }
-    if decoded is .Some(v) {
-        let copy = v.clone()
-        std.sync.Mutex.with(store.cats) { lru =>
-            let _ = lru.put(cache_key.clone(), move copy)
-        }
-        return .Some(v)
+    match move decoded {
+        .Some(v) => {
+            let shared = std.sync.Shared.new(move v)
+            let for_cache = std.sync.Shared.share(shared)
+            let evicted: Option<std.sync.Shared<Vec<str>>> = std.sync.Mutex.with(store.cats) { mut cc =>
+                let slot: u32 = if cc.free.len() > 0u64 {
+                    cc.free.pop() catch { std.NotFound { .. } => 0u32 }
+                } else {
+                    let s = cc.entries.len().to_u32()
+                    cc.entries.push(.None)
+                    s
+                }
+                let prev_slot_val = std.mem.replace(mut cc.entries[slot.to_u64()], .Some(move for_cache))
+                match move prev_slot_val {
+                    .Some(orphan) => std.sync.Shared.release(move orphan),
+                    .None => (),
+                }
+                match cc.lru.push(move cache_key, slot) {
+                    .Some((_, old_slot)) => {
+                        let old_entry = std.mem.replace(mut cc.entries[old_slot.to_u64()], .None)
+                        cc.free.push(old_slot)
+                        old_entry
+                    },
+                    .None => .None,
+                }
+            }
+            match move evicted {
+                .Some(old) => std.sync.Shared.release(move old),
+                .None => (),
+            }
+            .Some(shared)
+        },
+        .None => .None,
     }
-    .None
+}
+
+priv fn ascii_starts_with_lower(s: str, lower_prefix: str) -> bool {
+    let pbs = std.bytes.of_str(lower_prefix)
+    let plen = pbs.len()
+    let sbs = std.bytes.of_str(s)
+    if sbs.len() < plen {
+        return false
+    }
+    for i in 0u64..plen {
+        let b = sbs[i]
+        let lb = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        if lb != pbs[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn list_has_geo_prefix(items: [codec.JsonVal], prefix: str) -> bool {
+    for it in items {
+        if it is .Str(s) {
+            if ascii_starts_with_lower(s, prefix) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn obj_field_has_geo_prefix(fields: [codec.JsonField], key: str, prefix: str) -> bool {
+    if codec.json_obj_get(fields, key) is .Some(.Arr(arr)) {
+        return list_has_geo_prefix(arr.view_of(), prefix)
+    }
+    false
+}
+
+priv fn rule_needs_geo(rule: codec.JsonVal, has_site: bool, has_ip: bool) -> bool {
+    if rule is .Obj(rule_fs) {
+        if has_site && obj_field_has_geo_prefix(rule_fs.view_of(), "domain", "geosite:") {
+            return true
+        }
+        if has_ip && obj_field_has_geo_prefix(rule_fs.view_of(), "ip", "geoip:") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn dns_server_needs_geo(srv: codec.JsonVal, has_site: bool, has_ip: bool) -> bool {
+    if srv is .Obj(sfs) {
+        if has_site && obj_field_has_geo_prefix(sfs.view_of(), "domains", "geosite:") {
+            return true
+        }
+        if has_ip && obj_field_has_geo_prefix(sfs.view_of(), "expectIPs", "geoip:") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn routing_needs_geo(fields: [codec.JsonField], has_site: bool, has_ip: bool) -> bool {
+    if codec.json_obj_get(fields, "routing") is .Some(.Obj(rfields)) {
+        if codec.json_obj_get(rfields.view_of(), "rules") is .Some(.Arr(rules_arr)) {
+            for rule in rules_arr {
+                if rule_needs_geo(rule, has_site, has_ip) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn dns_needs_geo(fields: [codec.JsonField], has_site: bool, has_ip: bool) -> bool {
+    if codec.json_obj_get(fields, "dns") is .Some(.Obj(dfields)) {
+        if codec.json_obj_get(dfields.view_of(), "servers") is .Some(.Arr(sarr)) {
+            for srv in sarr {
+                if dns_server_needs_geo(srv, has_site, has_ip) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn profile_fields_need_geo(fields: [codec.JsonField], has_site: bool, has_ip: bool) -> bool {
+    routing_needs_geo(fields, has_site, has_ip) || dns_needs_geo(fields, has_site, has_ip)
+}
+
+priv fn profile_needs_geo(prof: codec.JsonVal, has_site: bool, has_ip: bool) -> bool {
+    if prof is .Obj(fs) {
+        return profile_fields_need_geo(fs.view_of(), has_site, has_ip)
+    }
+    false
 }
 
 priv fn expand_geo_list(
@@ -442,31 +592,37 @@ priv fn expand_geo_list(
     is_site: bool,
 ) -> (Vec<codec.JsonVal>, bool) {
     let .Some(sh) = file_opt else {
-        let kept: Vec<codec.JsonVal> = []
-        for it in items { kept.push(it.clone()) }
-        return (kept, false)
+        return ([], false)
+    }
+    if !list_has_geo_prefix(items, prefix) {
+        return ([], false)
     }
     let out: Vec<codec.JsonVal> = []
     let changed = false
     let pfx_len = prefix.len()
     for it in items {
         if it is .Str(s) {
-            let ls = netutil.ascii_lower(s)
-            if ls.starts_with(prefix) {
+            if ascii_starts_with_lower(s, prefix) {
                 let sbs = std.bytes.of_str(s)
                 let cat = std.text.from_utf8_slice(sbs.view_of()[pfx_len..sbs.len()]) catch { std.Malformed { .. } => "" }
-                let expanded: Option<Vec<str>> = std.sync.Shared.with(sh) { f =>
+                let expanded: Option<std.sync.Shared<Vec<str>>> = std.sync.Shared.with(sh) { f =>
                     store.lookup_category(url, f, cat, is_site)
                 }
-                if expanded is .Some(entries) {
-                    changed = true
-                    for e in entries {
-                        if out.len() >= MAX_GEO_RULES_PER_ARRAY {
-                            break
+                match move expanded {
+                    .Some(entries_sh) => {
+                        changed = true
+                        std.sync.Shared.with(entries_sh) { entries =>
+                            for e in entries {
+                                if out.len() >= MAX_GEO_RULES_PER_ARRAY {
+                                    break
+                                }
+                                out.push(codec.JsonVal.Str(e.clone()))
+                            }
                         }
-                        out.push(codec.JsonVal.Str(e.clone()))
-                    }
-                    continue
+                        std.sync.Shared.release(move entries_sh)
+                        continue
+                    },
+                    .None => (),
                 }
             }
         }
@@ -489,91 +645,117 @@ priv fn expand_profile_geo(
         .Obj(fs) => fs,
         other => return (other, false),
     }
+    let has_site = site_file.is_some()
+    let has_ip = ip_file.is_some()
     let any_changed = false
 
-    if codec.json_obj_get(fields.view_of(), "routing") is .Some(rv) {
-        if rv is .Obj(rfields) {
-            let rf_mut = rfields.clone()
-            let r_changed = false
-            if codec.json_obj_get(rf_mut.view_of(), "rules") is .Some(rules_v) {
-                if rules_v is .Arr(rules_arr) {
-                    let new_rules: Vec<codec.JsonVal> = []
-                    for rule in rules_arr {
-                        if rule is .Obj(rule_fs) {
-                            let rfm = rule_fs.clone()
-                            if codec.json_obj_get(rfm.view_of(), "domain") is .Some(dv) {
-                                if dv is .Arr(darr) {
-                                    let (nd, ch) = expand_geo_list(darr.view_of(), "geosite:", site_url, site_file, store, true)
-                                    if ch {
-                                        codec.json_obj_set(mut rfm, "domain", codec.JsonVal.Arr(nd))
-                                        r_changed = true
+    if routing_needs_geo(fields.view_of(), has_site, has_ip) {
+        let routing_taken = codec.json_obj_take(mut fields, "routing")
+        match move routing_taken {
+            .Some(rv) => match move rv {
+                .Obj(rfields) => {
+                    let r_changed = false
+                    let rules_taken = codec.json_obj_take(mut rfields, "rules")
+                    match move rules_taken {
+                        .Some(rsv) => match move rsv {
+                            .Arr(rules_arr) => {
+                                for i in 0u64..rules_arr.len() {
+                                    if !rule_needs_geo(rules_arr[i], has_site, has_ip) {
+                                        continue
+                                    }
+                                    let rule = std.mem.replace(mut rules_arr[i], codec.JsonVal.Null)
+                                    match move rule {
+                                        .Obj(rule_fs) => {
+                                            if has_site && codec.json_obj_get(rule_fs.view_of(), "domain") is .Some(.Arr(darr)) {
+                                                let (nd, ch) = expand_geo_list(darr.view_of(), "geosite:", site_url, site_file, store, true)
+                                                if ch {
+                                                    codec.json_obj_set(mut rule_fs, "domain", codec.JsonVal.Arr(nd))
+                                                    r_changed = true
+                                                }
+                                            }
+                                            if has_ip && codec.json_obj_get(rule_fs.view_of(), "ip") is .Some(.Arr(iarr)) {
+                                                let (ni, ch) = expand_geo_list(iarr.view_of(), "geoip:", ip_url, ip_file, store, false)
+                                                if ch {
+                                                    codec.json_obj_set(mut rule_fs, "ip", codec.JsonVal.Arr(ni))
+                                                    r_changed = true
+                                                }
+                                            }
+                                            rules_arr[i] = codec.JsonVal.Obj(rule_fs)
+                                        },
+                                        other => {
+                                            rules_arr[i] = other
+                                        },
                                     }
                                 }
-                            }
-                            if codec.json_obj_get(rfm.view_of(), "ip") is .Some(iv) {
-                                if iv is .Arr(iarr) {
-                                    let (ni, ch) = expand_geo_list(iarr.view_of(), "geoip:", ip_url, ip_file, store, false)
-                                    if ch {
-                                        codec.json_obj_set(mut rfm, "ip", codec.JsonVal.Arr(ni))
-                                        r_changed = true
-                                    }
-                                }
-                            }
-                            new_rules.push(codec.JsonVal.Obj(rfm))
-                        } else {
-                            new_rules.push(rule.clone())
-                        }
+                                codec.json_obj_set(mut rfields, "rules", codec.JsonVal.Arr(rules_arr))
+                            },
+                            other => codec.json_obj_set(mut rfields, "rules", move other),
+                        },
+                        .None => (),
                     }
                     if r_changed {
-                        codec.json_obj_set(mut rf_mut, "rules", codec.JsonVal.Arr(new_rules))
-                        codec.json_obj_set(mut fields, "routing", codec.JsonVal.Obj(rf_mut))
                         any_changed = true
                     }
-                }
-            }
+                    codec.json_obj_set(mut fields, "routing", codec.JsonVal.Obj(rfields))
+                },
+                other => codec.json_obj_set(mut fields, "routing", move other),
+            },
+            .None => (),
         }
     }
 
-    if codec.json_obj_get(fields.view_of(), "dns") is .Some(dv) {
-        if dv is .Obj(dfields) {
-            let df_mut = dfields.clone()
-            let d_changed = false
-            if codec.json_obj_get(df_mut.view_of(), "servers") is .Some(sv) {
-                if sv is .Arr(sarr) {
-                    let new_servers: Vec<codec.JsonVal> = []
-                    for srv in sarr {
-                        if srv is .Obj(sfs) {
-                            let sfm = sfs.clone()
-                            if codec.json_obj_get(sfm.view_of(), "domains") is .Some(sdv) {
-                                if sdv is .Arr(sdarr) {
-                                    let (nd, ch) = expand_geo_list(sdarr.view_of(), "geosite:", site_url, site_file, store, true)
-                                    if ch {
-                                        codec.json_obj_set(mut sfm, "domains", codec.JsonVal.Arr(nd))
-                                        d_changed = true
+    if dns_needs_geo(fields.view_of(), has_site, has_ip) {
+        let dns_taken = codec.json_obj_take(mut fields, "dns")
+        match move dns_taken {
+            .Some(dv) => match move dv {
+                .Obj(dfields) => {
+                    let d_changed = false
+                    let servers_taken = codec.json_obj_take(mut dfields, "servers")
+                    match move servers_taken {
+                        .Some(sv) => match move sv {
+                            .Arr(sarr) => {
+                                for i in 0u64..sarr.len() {
+                                    if !dns_server_needs_geo(sarr[i], has_site, has_ip) {
+                                        continue
+                                    }
+                                    let srv = std.mem.replace(mut sarr[i], codec.JsonVal.Null)
+                                    match move srv {
+                                        .Obj(sfs) => {
+                                            if has_site && codec.json_obj_get(sfs.view_of(), "domains") is .Some(.Arr(sdarr)) {
+                                                let (nd, ch) = expand_geo_list(sdarr.view_of(), "geosite:", site_url, site_file, store, true)
+                                                if ch {
+                                                    codec.json_obj_set(mut sfs, "domains", codec.JsonVal.Arr(nd))
+                                                    d_changed = true
+                                                }
+                                            }
+                                            if has_ip && codec.json_obj_get(sfs.view_of(), "expectIPs") is .Some(.Arr(eiarr)) {
+                                                let (ni, ch) = expand_geo_list(eiarr.view_of(), "geoip:", ip_url, ip_file, store, false)
+                                                if ch {
+                                                    codec.json_obj_set(mut sfs, "expectIPs", codec.JsonVal.Arr(ni))
+                                                    d_changed = true
+                                                }
+                                            }
+                                            sarr[i] = codec.JsonVal.Obj(sfs)
+                                        },
+                                        other => {
+                                            sarr[i] = other
+                                        },
                                     }
                                 }
-                            }
-                            if codec.json_obj_get(sfm.view_of(), "expectIPs") is .Some(eiv) {
-                                if eiv is .Arr(eiarr) {
-                                    let (ni, ch) = expand_geo_list(eiarr.view_of(), "geoip:", ip_url, ip_file, store, false)
-                                    if ch {
-                                        codec.json_obj_set(mut sfm, "expectIPs", codec.JsonVal.Arr(ni))
-                                        d_changed = true
-                                    }
-                                }
-                            }
-                            new_servers.push(codec.JsonVal.Obj(sfm))
-                        } else {
-                            new_servers.push(srv.clone())
-                        }
+                                codec.json_obj_set(mut dfields, "servers", codec.JsonVal.Arr(sarr))
+                            },
+                            other => codec.json_obj_set(mut dfields, "servers", move other),
+                        },
+                        .None => (),
                     }
                     if d_changed {
-                        codec.json_obj_set(mut df_mut, "servers", codec.JsonVal.Arr(new_servers))
-                        codec.json_obj_set(mut fields, "dns", codec.JsonVal.Obj(df_mut))
                         any_changed = true
                     }
-                }
-            }
+                    codec.json_obj_set(mut fields, "dns", codec.JsonVal.Obj(dfields))
+                },
+                other => codec.json_obj_set(mut fields, "dns", move other),
+            },
+            .None => (),
         }
     }
 
@@ -588,21 +770,29 @@ pub fn expand_xray_doc_geo(
     ip_file: Option<std.sync.Shared<GeoDatFile>>,
     store: GeoStore,
 ) -> (codec.JsonVal, bool) {
-    if site_file.is_none() && ip_file.is_none() {
+    let has_site = site_file.is_some()
+    let has_ip = ip_file.is_some()
+    if !has_site && !has_ip {
         return (root, false)
     }
     match move root {
         .Arr(items) => {
-            let out: Vec<codec.JsonVal> = []
             let changed = false
-            for it in items {
-                let (ep, ch) = expand_profile_geo(it.clone(), site_url, site_file, ip_url, ip_file, store)
+            for i in 0u64..items.len() {
+                if !profile_needs_geo(items[i], has_site, has_ip) {
+                    continue
+                }
+                let item = std.mem.replace(mut items[i], codec.JsonVal.Null)
+                let (ep, ch) = expand_profile_geo(move item, site_url, site_file, ip_url, ip_file, store)
                 if ch { changed = true }
-                out.push(move ep)
+                items[i] = ep
             }
-            (codec.JsonVal.Arr(out), changed)
+            (codec.JsonVal.Arr(items), changed)
         },
         .Obj(fs) => {
+            if !profile_fields_need_geo(fs.view_of(), has_site, has_ip) {
+                return (codec.JsonVal.Obj(fs), false)
+            }
             expand_profile_geo(codec.JsonVal.Obj(fs), site_url, site_file, ip_url, ip_file, store)
         },
         other => (other, false),

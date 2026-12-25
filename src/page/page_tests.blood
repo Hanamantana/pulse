@@ -12,6 +12,8 @@ test "crypto_links_and_qr_and_html_escape" {
         let svg = qr_to_svg(url)
         assert svg.starts_with("<svg ")
         assert svg.contains("<path ")
+        // Top-left finder pattern top edge is 7 consecutive dark modules starting at (4, 4)
+        assert svg.contains("M4 4h7v1h-7z")
         assert html_escape("<script>&\"'</script>") == "&lt;script&gt;&amp;&quot;&#39;&lt;/script&gt;"
     }
 }
@@ -32,5 +34,34 @@ test "remnawave_subpage_v1_config_parsing_and_render" {
 
         let resolved = resolve_url_template("rabbithole://add/{{SUBSCRIPTION_LINK}}?u={{USERNAME}}&c={{HAPP_CRYPT4_LINK}}", "https://sub.example.com/u1", "happ://crypt4/abc", "", "", "alice")
         assert resolved == "rabbithole://add/https://sub.example.com/u1?u=alice&c=happ://crypt4/abc"
+
+        // Single-pass edge cases: unknown placeholder preserved, nested braces, unclosed brace, no re-expansion
+        let edge = resolve_url_template("{{{USERNAME}}}|{{HAPP_CODE}}|{{broken {{SUB_URL}}|{{USERNAME}}", "https://s.io/x", "", "", "", "{{SUB_URL}}")
+        assert edge == "{{{SUB_URL}}}|{{HAPP_CODE}}|{{broken https://s.io/x|{{SUB_URL}}"
+        assert resolve_url_template("https://static.example.com/no-vars", "https://s.io/x", "", "", "", "alice") == "https://static.example.com/no-vars"
+
+        let ctx = SubPageContext {
+            title: "My <VPN>",
+            meta_title: "",
+            meta_description: "",
+            logo_url: "",
+            support_url: "",
+            username: "bob",
+            status: "ACTIVE",
+            used_bytes: 1024u64,
+            limit_bytes: 0u64,
+            lifetime_bytes: 0u64,
+            expire_at: "2027-01-01",
+            sub_url: "https://s.io/u",
+            happ_crypt4: "c4",
+            happ_crypt3: "c3",
+            incy_crypt1: "i1",
+            qr_svg: "<svg/>",
+            hide_get_link: false,
+            tv_enabled: true,
+            platforms: [],
+        }
+        let custom = render_custom_template("<h1>{{TITLE}}</h1><p>{{USERNAME}}:{{TRAFFIC_USED}}/{{TRAFFIC_LIMIT}}</p>{{QR_SVG}}|{{TV_ENABLED}}|{{CSP_NONCE}}|{{UNKNOWN}}", ctx, "n123")
+        assert custom == "<h1>My &lt;VPN&gt;</h1><p>bob:1 KB/Unlimited</p><svg/>|true|n123|{{UNKNOWN}}"
     }
 }

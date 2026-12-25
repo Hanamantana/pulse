@@ -257,6 +257,30 @@ priv fn qr_version_bits(ver: u64) -> u64 {
     (ver << 12u64) | rem
 }
 
+priv fn qr_set_dark(mut mod_dark: Vec<u8>, size: u64, r: u64, c: u64, dark: bool) {
+    mod_dark[r * size + c] = if dark { 1u8 } else { 0u8 }
+}
+
+priv fn write_format_bits(mut mod_dark: Vec<u8>, size: u64, mask: u64) {
+    let bits = qr_format_bits_l(mask)
+    for i in 0u64..6u64 {
+        qr_set_dark(mut mod_dark, size, i, 8u64, ((bits >> i) & 1u64) != 0u64)
+    }
+    qr_set_dark(mut mod_dark, size, 7u64, 8u64, ((bits >> 6u64) & 1u64) != 0u64)
+    qr_set_dark(mut mod_dark, size, 8u64, 8u64, ((bits >> 7u64) & 1u64) != 0u64)
+    qr_set_dark(mut mod_dark, size, 8u64, 7u64, ((bits >> 8u64) & 1u64) != 0u64)
+    for i in 9u64..15u64 {
+        qr_set_dark(mut mod_dark, size, 8u64, 14u64 - i, ((bits >> i) & 1u64) != 0u64)
+    }
+    for i in 0u64..8u64 {
+        qr_set_dark(mut mod_dark, size, 8u64, size - 1u64 - i, ((bits >> i) & 1u64) != 0u64)
+    }
+    for i in 8u64..15u64 {
+        qr_set_dark(mut mod_dark, size, size - 15u64 + i, 8u64, ((bits >> i) & 1u64) != 0u64)
+    }
+    qr_set_dark(mut mod_dark, size, size - 8u64, 8u64, true)
+}
+
 priv fn draw_format_bits(mut mod_dark: Vec<u8>, mut is_func: Vec<u8>, size: u64, mask: u64) {
     let bits = qr_format_bits_l(mask)
     for i in 0u64..6u64 {
@@ -418,16 +442,15 @@ pub fn qr_encode_matrix(text: str) -> Option<(u64, Vec<u8>)> {
     let best_grid: Vec<u8> = []
     for mask in 0u64..8u64 {
         let g = mod_dark.clone()
-        let f = is_func.clone()
         for r in 0u64..size {
             for c in 0u64..size {
                 let idx = r * size + c
-                if f[idx] == 0u8 && mask_cond(mask, r, c) {
+                if is_func[idx] == 0u8 && mask_cond(mask, r, c) {
                     g[idx] = g[idx] ^ 1u8
                 }
             }
         }
-        draw_format_bits(mut g, mut f, size, mask)
+        write_format_bits(mut g, size, mask)
         let p = qr_penalty(g.view_of(), size)
         if p < best_pen {
             best_pen = p
@@ -452,13 +475,26 @@ pub fn qr_to_svg(text: str) -> str {
     out.push_u64(full)
     out.push_str("\" role=\"img\" aria-label=\"Subscription QR code\" shape-rendering=\"crispEdges\"><rect width=\"100%\" height=\"100%\" fill=\"#ffffff\"/><path fill=\"#0b0d12\" d=\"")
     for r in 0u64..size {
-        for c in 0u64..size {
-            if grid[r * size + c] != 0u8 {
+        let row_off = r * size
+        let c: u64 = 0u64
+        while c < size {
+            if grid[row_off + c] != 0u8 {
+                let start = c
+                while c < size && grid[row_off + c] != 0u8 {
+                    c += 1u64
+                }
+                let run = c - start
                 out.push_byte('M')
-                out.push_u64(c + quiet)
+                out.push_u64(start + quiet)
                 out.push_byte(' ')
                 out.push_u64(r + quiet)
-                out.push_str("h1v1h-1z")
+                out.push_byte('h')
+                out.push_u64(run)
+                out.push_str("v1h-")
+                out.push_u64(run)
+                out.push_byte('z')
+            } else {
+                c += 1u64
             }
         }
     }

@@ -62,38 +62,80 @@ priv fn escape_json_for_script(raw_json: str) -> str {
     out.to_str() catch { std.Malformed { .. } => "{}" }
 }
 
-priv fn replace_all_str(haystack: str, needle: str, repl: str) -> str {
-    if needle.is_empty() {
-        return haystack.clone()
+priv struct TplVar {
+    pub key: str,
+    pub val: str,
+}
+
+priv fn match_tpl_key(hbs: [u8], start: u64, end: u64, key: str) -> bool {
+    let kbs = std.bytes.of_str(key)
+    let len = end - start
+    if len != kbs.len() {
+        return false
     }
-    let hbs = std.bytes.of_str(haystack)
-    let nbs = std.bytes.of_str(needle)
-    let nlen = nbs.len()
-    if hbs.len() < nlen {
-        return haystack.clone()
+    for j in 0u64..len {
+        if hbs[start + j] != kbs[j] {
+            return false
+        }
     }
-    let out = std.bytes.Bytes.with_capacity(hbs.len() + 64u64)
+    true
+}
+
+priv fn expand_template_vars(tpl: str, vars: [TplVar]) -> str {
+    let hbs = std.bytes.of_str(tpl)
+    let n = hbs.len()
+    if n < 4u64 {
+        return tpl.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(n + 64u64)
     let i: u64 = 0u64
-    while i < hbs.len() {
-        let matched = false
-        if i + nlen <= hbs.len() {
-            matched = true
-            for j in 0u64..nlen {
-                if hbs[i + j] != nbs[j] {
-                    matched = false
+    let lit_start: u64 = 0u64
+    while i < n {
+        if i + 3u64 < n && hbs[i] == '{' && hbs[i + 1u64] == '{' {
+            let kstart = i + 2u64
+            let j = kstart
+            let found_close = false
+            while j + 1u64 < n {
+                if hbs[j] == '}' && hbs[j + 1u64] == '}' {
+                    found_close = true
                     break
+                }
+                if hbs[j] == '{' && hbs[j + 1u64] == '{' {
+                    break
+                }
+                if j - kstart > 64u64 {
+                    break
+                }
+                j += 1u64
+            }
+            if found_close {
+                let matched = false
+                for v in vars {
+                    if match_tpl_key(hbs.view_of(), kstart, j, v.key) {
+                        if i > lit_start {
+                            out.push_bytes(hbs.view_of()[lit_start..i])
+                        }
+                        out.push_str(v.val)
+                        i = j + 2u64
+                        lit_start = i
+                        matched = true
+                        break
+                    }
+                }
+                if matched {
+                    continue
                 }
             }
         }
-        if matched {
-            out.push_str(repl)
-            i += nlen
-        } else {
-            out.push_byte(hbs[i])
-            i += 1u64
-        }
+        i += 1u64
     }
-    out.to_str() catch { std.Malformed { .. } => haystack.clone() }
+    if lit_start == 0u64 {
+        return tpl.clone()
+    }
+    if lit_start < n {
+        out.push_bytes(hbs.view_of()[lit_start..n])
+    }
+    out.to_str() catch { std.Malformed { .. } => tpl.clone() }
 }
 
 pub fn format_bytes_human(n: u64) -> str {
@@ -129,24 +171,29 @@ priv fn parse_u64_json(v: codec.JsonVal) -> u64 {
 }
 
 pub fn resolve_url_template(tpl: str, sub_url: str, crypt4: str, crypt3: str, incy1: str, username: str) -> str {
+    if !tpl.contains("{{") {
+        return tpl.clone()
+    }
     let b64_url = std.enc.base64_str(std.bytes.of_str(sub_url).view_of(), std.enc.Base64.Standard)
     let enc_url = netutil.url_path_escape(sub_url)
     let crypto_best = if !crypt4.is_empty() { crypt4.clone() } else { crypt3.clone() }
-    let r = replace_all_str(tpl, "{{SUBSCRIPTION_LINK}}", sub_url)
-    r = replace_all_str(r, "{{SUBSCRIPTION_LINK_ENCODED}}", enc_url)
-    r = replace_all_str(r, "{{SUBSCRIPTION_URL}}", sub_url)
-    r = replace_all_str(r, "{{SUB_URL}}", sub_url)
-    r = replace_all_str(r, "{{CRYPTO_LINK}}", crypto_best)
-    r = replace_all_str(r, "{{HAPP_CRYPT4_LINK}}", crypt4)
-    r = replace_all_str(r, "{{HAPP_CRYPT4}}", crypt4)
-    r = replace_all_str(r, "{{HAPP_CRYPT3_LINK}}", crypt3)
-    r = replace_all_str(r, "{{HAPP_CRYPT3}}", crypt3)
-    r = replace_all_str(r, "{{INCY_CRYPT1_LINK}}", incy1)
-    r = replace_all_str(r, "{{INCY_CRYPT1}}", incy1)
-    r = replace_all_str(r, "{{BASE64_URL}}", b64_url)
-    r = replace_all_str(r, "{{ENCODED_URL}}", enc_url)
-    r = replace_all_str(r, "{{USERNAME}}", username)
-    r
+    let vars: Vec<TplVar> = [
+        TplVar { key: "SUBSCRIPTION_LINK", val: sub_url.clone() },
+        TplVar { key: "SUBSCRIPTION_LINK_ENCODED", val: enc_url.clone() },
+        TplVar { key: "SUBSCRIPTION_URL", val: sub_url.clone() },
+        TplVar { key: "SUB_URL", val: sub_url.clone() },
+        TplVar { key: "CRYPTO_LINK", val: crypto_best },
+        TplVar { key: "HAPP_CRYPT4_LINK", val: crypt4.clone() },
+        TplVar { key: "HAPP_CRYPT4", val: crypt4.clone() },
+        TplVar { key: "HAPP_CRYPT3_LINK", val: crypt3.clone() },
+        TplVar { key: "HAPP_CRYPT3", val: crypt3.clone() },
+        TplVar { key: "INCY_CRYPT1_LINK", val: incy1.clone() },
+        TplVar { key: "INCY_CRYPT1", val: incy1.clone() },
+        TplVar { key: "BASE64_URL", val: b64_url },
+        TplVar { key: "ENCODED_URL", val: enc_url },
+        TplVar { key: "USERNAME", val: username.clone() },
+    ]
+    expand_template_vars(tpl, vars.view_of())
 }
 
 priv fn simple_app(name: str, featured: bool, store_url: str, import_url: str) -> panel.SubPageAppDef {
@@ -311,24 +358,29 @@ priv fn build_page_data_json(ctx: SubPageContext) -> str {
 }
 
 priv fn render_custom_template(tpl: str, ctx: SubPageContext, nonce: str) -> str {
+    if !tpl.contains("{{") {
+        return tpl.clone()
+    }
     let data_json = escape_json_for_script(build_page_data_json(ctx))
     let used_str = format_bytes_human(ctx.used_bytes)
     let limit_str = if ctx.limit_bytes == 0u64 { "Unlimited" } else { format_bytes_human(ctx.limit_bytes) }
-    let r = replace_all_str(tpl, "{{TITLE}}", html_escape(ctx.title))
-    r = replace_all_str(r, "{{USERNAME}}", html_escape(ctx.username))
-    r = replace_all_str(r, "{{STATUS}}", html_escape(ctx.status))
-    r = replace_all_str(r, "{{TRAFFIC_USED}}", html_escape(used_str))
-    r = replace_all_str(r, "{{TRAFFIC_LIMIT}}", html_escape(limit_str))
-    r = replace_all_str(r, "{{EXPIRE_AT}}", html_escape(ctx.expire_at))
-    r = replace_all_str(r, "{{SUB_URL}}", html_escape(ctx.sub_url))
-    r = replace_all_str(r, "{{HAPP_CRYPT4}}", html_escape(ctx.happ_crypt4))
-    r = replace_all_str(r, "{{HAPP_CRYPT3}}", html_escape(ctx.happ_crypt3))
-    r = replace_all_str(r, "{{INCY_CRYPT1}}", html_escape(ctx.incy_crypt1))
-    r = replace_all_str(r, "{{QR_SVG}}", ctx.qr_svg)
-    r = replace_all_str(r, "{{TV_ENABLED}}", if ctx.tv_enabled { "true" } else { "false" })
-    r = replace_all_str(r, "{{CSP_NONCE}}", nonce)
-    r = replace_all_str(r, "{{PAGE_DATA_JSON}}", data_json)
-    r
+    let vars: Vec<TplVar> = [
+        TplVar { key: "TITLE", val: html_escape(ctx.title) },
+        TplVar { key: "USERNAME", val: html_escape(ctx.username) },
+        TplVar { key: "STATUS", val: html_escape(ctx.status) },
+        TplVar { key: "TRAFFIC_USED", val: html_escape(used_str) },
+        TplVar { key: "TRAFFIC_LIMIT", val: html_escape(limit_str) },
+        TplVar { key: "EXPIRE_AT", val: html_escape(ctx.expire_at) },
+        TplVar { key: "SUB_URL", val: html_escape(ctx.sub_url) },
+        TplVar { key: "HAPP_CRYPT4", val: html_escape(ctx.happ_crypt4) },
+        TplVar { key: "HAPP_CRYPT3", val: html_escape(ctx.happ_crypt3) },
+        TplVar { key: "INCY_CRYPT1", val: html_escape(ctx.incy_crypt1) },
+        TplVar { key: "QR_SVG", val: ctx.qr_svg.clone() },
+        TplVar { key: "TV_ENABLED", val: if ctx.tv_enabled { "true" } else { "false" } },
+        TplVar { key: "CSP_NONCE", val: nonce.clone() },
+        TplVar { key: "PAGE_DATA_JSON", val: data_json },
+    ]
+    expand_template_vars(tpl, vars.view_of())
 }
 
 pub fn render_default_sub_page(ctx: SubPageContext, nonce: str) -> str {
