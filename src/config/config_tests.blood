@@ -48,7 +48,7 @@ test "config_from_env_merge_linked_subs" {
     let base: Vec<(str, str)> = [("REMNAWAVE_URL", "https://panel.example.com")]
     provide { MapEnv(base) } {
         let cfg = Config.from_env() catch { _ => { assert false; return () } }
-        assert cfg.merge_linked_subs
+        assert !cfg.merge_linked_subs
     }
 
     let disabled: Vec<(str, str)> = [

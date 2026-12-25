@@ -118,12 +118,13 @@ pub fn normalize_client_class(user_agent: str, accept: str) -> str {
     "other:${h}"
 }
 
-pub fn build_sub_cache_key(
+pub fn build_sub_cache_key_gen(
     short_uuid: str,
     force_xray_json: bool,
     user_agent: str,
     accept: str,
     hwid_headers: [(str, str)],
+    spec_gen: u64,
 ) -> str {
     let client_cls = normalize_client_class(user_agent, accept)
     let mode_tag = if force_xray_json { "xj" } else { "sub" }
@@ -135,7 +136,21 @@ pub fn build_sub_cache_key(
             break
         }
     }
-    "${short_uuid}|${mode_tag}|${client_cls}|${hwid_tag}"
+    if spec_gen == 0u64 {
+        "${short_uuid}|${mode_tag}|${client_cls}|${hwid_tag}"
+    } else {
+        "${short_uuid}|${mode_tag}|${client_cls}|${hwid_tag}|g${spec_gen}"
+    }
+}
+
+pub fn build_sub_cache_key(
+    short_uuid: str,
+    force_xray_json: bool,
+    user_agent: str,
+    accept: str,
+    hwid_headers: [(str, str)],
+) -> str {
+    build_sub_cache_key_gen(short_uuid, force_xray_json, user_agent, accept, hwid_headers, 0u64)
 }
 
 pub fn client_accepts_gzip(accept_encoding: str) -> bool {

@@ -54,6 +54,7 @@ priv const SPEC_RELOAD_INTERVAL_NS: u64 = 5_000_000_000u64
 
 priv struct CachedSpecState {
     pub spec: std.sync.Shared<InjectorSpec>,
+    pub generation: u64,
     pub stamps: Vec<FileStatStamp>,
     pub last_checked_ns: u64,
     pub reloading: bool,
@@ -126,6 +127,7 @@ pub fn InjectorStore.new(cfg: config.Config) -> InjectorStore needs { std.sys.Fs
     let init_sh = std.sync.Shared.new(initial)
     let spec_state = std.sync.Shared.new_mutex(CachedSpecState {
         spec: init_sh.share(),
+        generation: 0u64,
         stamps: initial_stamps,
         last_checked_ns: 0u64,
         reloading: false,
@@ -359,22 +361,22 @@ priv fn stamps_consistent_with_pre(pre_stamps: [FileStatStamp], post_stamps: [Fi
 /// Returns the active InjectorSpec (stat-guarded 5s hot-reload when INJECTORS_FILE is set;
 /// skips disk read and YAML parsing when injectors_file and referenced local files are unchanged,
 /// single-flights concurrent reloads, and serves stale spec automatically if the file has a syntax error during editing).
-pub fn InjectorStore.get_spec_shared(store: InjectorStore, now_ns: u64) -> std.sync.Shared<InjectorSpec> needs { std.sys.Fs } {
+pub fn InjectorStore.get_spec_with_generation(store: InjectorStore, now_ns: u64) -> (std.sync.Shared<InjectorSpec>, u64) needs { std.sys.Fs } {
     if !store.has_file {
-        return store.initial_spec.share()
+        return (store.initial_spec.share(), 0u64)
     }
 
-    let (fast_sh, prev_stamps): (Option<std.sync.Shared<InjectorSpec>>, Vec<FileStatStamp>) =
+    let (fast_sh, fast_gen, prev_stamps): (Option<std.sync.Shared<InjectorSpec>>, u64, Vec<FileStatStamp>) =
         std.sync.Shared.with_mutex(store.spec_state) { mut st =>
             if st.reloading || (st.last_checked_ns > 0u64 && now_ns < st.last_checked_ns + SPEC_RELOAD_INTERVAL_NS) {
-                (.Some(st.spec.share()), [])
+                (.Some(st.spec.share()), st.generation, [])
             } else {
                 st.reloading = true
-                (.None, st.stamps.clone())
+                (.None, st.generation, st.stamps.clone())
             }
         }
     match move fast_sh {
-        .Some(sh) => return sh,
+        .Some(sh) => return (sh, fast_gen),
         .None => (),
     }
 
@@ -382,7 +384,7 @@ pub fn InjectorStore.get_spec_shared(store: InjectorStore, now_ns: u64) -> std.s
         return std.sync.Shared.with_mutex(store.spec_state) { mut st =>
             st.last_checked_ns = now_ns
             st.reloading = false
-            st.spec.share()
+            (st.spec.share(), st.generation)
         }
     }
 
@@ -417,7 +419,7 @@ pub fn InjectorStore.get_spec_shared(store: InjectorStore, now_ns: u64) -> std.s
         std.Result.Ok((loaded, new_stamps, clean)) => {
             let new_sh = std.sync.Shared.new(loaded)
             let ret_sh = new_sh.share()
-            let old_sh = std.sync.Shared.with_mutex(store.spec_state) { mut st =>
+            let (old_sh, new_gen) = std.sync.Shared.with_mutex(store.spec_state) { mut st =>
                 if clean {
                     st.stamps = new_stamps
                     st.last_checked_ns = now_ns
@@ -425,20 +427,26 @@ pub fn InjectorStore.get_spec_shared(store: InjectorStore, now_ns: u64) -> std.s
                     st.stamps = []
                     st.last_checked_ns = 0u64
                 }
+                st.generation += 1u64
                 st.reloading = false
-                std.mem.replace(mut st.spec, move new_sh)
+                (std.mem.replace(mut st.spec, move new_sh), st.generation)
             }
             std.sync.Shared.release(move old_sh)
-            ret_sh
+            (ret_sh, new_gen)
         },
         std.Result.Err(_) => {
             std.sync.Shared.with_mutex(store.spec_state) { mut st =>
                 st.last_checked_ns = now_ns
                 st.reloading = false
-                st.spec.share()
+                (st.spec.share(), st.generation)
             }
         },
     }
+}
+
+pub fn InjectorStore.get_spec_shared(store: InjectorStore, now_ns: u64) -> std.sync.Shared<InjectorSpec> needs { std.sys.Fs } {
+    let (sh, _) = store.get_spec_with_generation(now_ns)
+    sh
 }
 
 priv fn fetch_http_body(url: str, proxy_url: str, max_bytes: u64, cached_roots: Option<tls.TrustStore>) -> Vec<u8> needs { http.Client, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { InjectorError } {

@@ -13,6 +13,25 @@
 #   3. Optional `rwp-shop` Trust Levels integration (read-only from Remnawave user metadata
 #      `rwp_trust` & `rwp_trust_level`): route the same host name to different sources or
 #      `drop` (hide) it for untrusted / newbie users.
+#   4. Optional `linked_subs` section: merge RWP Shop linked subscriptions (`metadata.linked_subs`)
+#      into the primary subscription (disabled by default; hot-reloaded with this file).
+
+linked_subs:
+  enabled: false                  # disabled by default; set true to enable linked subscription merging
+  position: end                   # start | upper_middle | middle | end
+  append_traffic_left: false      # append `Traffic-Left` header from linked sub to node name/remark
+  exclude: []                     # list of "shortUuid:hwid" (or "shortUuid") to skip merging
+  xray:
+    hosts: true                   # insert linked Xray configs into the JSON array
+    outbounds: false              # inject linked outbounds into each primary Xray config (runs before hosts)
+  mihomo:
+    enabled: true
+    proxy_groups: true            # insert linked proxy names into matching proxy-groups
+    inline_providers: true        # also inject linked proxies into inline proxy-providers' payload
+  singbox:
+    enabled: true
+  base64:
+    enabled: true
 
 sources:
   # External URI feed (vless://, trojan://, ss://, hysteria2://; plain or Base64)

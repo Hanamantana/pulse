@@ -1,11 +1,26 @@
 namespace subscription;
 
+priv fn enabled_linked_spec() -> injector.LinkedSubsSpec {
+    let sp = injector.LinkedSubsSpec.default_disabled()
+    sp.configured = true
+    sp.enabled = true
+    sp
+}
+
 test "linked_subs_merge_all_formats" {
     provide { std.sys.Host } {
+        let sp = enabled_linked_spec()
+        let empty: Vec<str> = []
+
+        // Disabled spec does nothing
+        let sp_off = injector.LinkedSubsSpec.default_disabled()
         let p_xray = std.bytes.of_str("[{\"remarks\":\"Main\",\"outbounds\":[]}]")
         let c_xray = std.bytes.of_str("[{\"remarks\":\"Main\",\"outbounds\":[]},{\"remarks\":\"Extra\",\"outbounds\":[]}]")
-        let linked_x: Vec<Vec<u8>> = [c_xray]
-        let (mx, chx) = merge_linked_bodies(p_xray.view_of(), linked_x.view_of())
+        let linked_x: Vec<LinkedSubInput> = [LinkedSubInput { body: c_xray, traffic_left_suffix: "" }]
+        let (_, ch_off) = merge_linked_bodies_with_spec(p_xray.view_of(), linked_x.view_of(), sp_off, empty.view_of(), empty.view_of())
+        assert !ch_off
+
+        let (mx, chx) = merge_linked_bodies_with_spec(p_xray.view_of(), linked_x.view_of(), sp.clone(), empty.view_of(), empty.view_of())
         assert chx
         let mx_str = std.text.from_utf8_slice(mx.view_of())?
         assert mx_str.contains("Main (2)")
@@ -13,16 +28,16 @@ test "linked_subs_merge_all_formats" {
 
         let p_sb = std.bytes.of_str("{\"outbounds\":[{\"type\":\"selector\",\"tag\":\"proxy\",\"outbounds\":[\"node-1\",\"direct\"]},{\"type\":\"vless\",\"tag\":\"node-1\",\"server\":\"1.1.1.1\",\"server_port\":443},{\"type\":\"direct\",\"tag\":\"direct\"}]}")
         let c_sb = std.bytes.of_str("{\"outbounds\":[{\"type\":\"selector\",\"tag\":\"proxy\",\"outbounds\":[\"node-1\"]},{\"type\":\"vless\",\"tag\":\"node-1\",\"server\":\"2.2.2.2\",\"server_port\":443},{\"type\":\"direct\",\"tag\":\"direct\"}]}")
-        let linked_sb: Vec<Vec<u8>> = [c_sb]
-        let (msb, chsb) = merge_linked_bodies(p_sb.view_of(), linked_sb.view_of())
+        let linked_sb: Vec<LinkedSubInput> = [LinkedSubInput { body: c_sb, traffic_left_suffix: "" }]
+        let (msb, chsb) = merge_linked_bodies_with_spec(p_sb.view_of(), linked_sb.view_of(), sp.clone(), empty.view_of(), empty.view_of())
         assert chsb
         let msb_str = std.text.from_utf8_slice(msb.view_of())?
         assert msb_str.contains("node-1 (2)")
 
         let u1 = std.enc.base64_str(std.bytes.of_str("vless://a@1.1.1.1:443#A\n").view_of(), std.enc.Base64.Standard)
         let u2 = std.enc.base64_str(std.bytes.of_str("vless://b@2.2.2.2:443#B\n").view_of(), std.enc.Base64.Standard)
-        let linked_u: Vec<Vec<u8>> = [std.bytes.of_str(u2)]
-        let (mu, chu) = merge_linked_bodies(std.bytes.of_str(u1).view_of(), linked_u.view_of())
+        let linked_u: Vec<LinkedSubInput> = [LinkedSubInput { body: std.bytes.of_str(u2), traffic_left_suffix: "" }]
+        let (mu, chu) = merge_linked_bodies_with_spec(std.bytes.of_str(u1).view_of(), linked_u.view_of(), sp, empty.view_of(), empty.view_of())
         assert chu
         let dec = std.enc.base64_decode_vec(mu.view_of(), std.enc.Base64.Standard)?
         let dstr = std.text.from_utf8_slice(dec.view_of())?
@@ -31,25 +46,190 @@ test "linked_subs_merge_all_formats" {
     }
 }
 
-test "linked_subs_merge_mihomo_direct_and_fallback" {
+test "linked_subs_merge_mihomo_direct_fallback_and_inline_providers" {
     provide { std.sys.Host } {
-        // Direct match: proxy-group references primary proxy "n1"
-        let p_direct = codec.json_parse(std.bytes.of_str("{\"proxies\":[{\"name\":\"n1\",\"type\":\"vless\"}],\"proxy-groups\":[{\"name\":\"AUTO\",\"type\":\"url-test\",\"proxies\":[\"n1\"]},{\"name\":\"DIRECT_ONLY\",\"type\":\"select\",\"proxies\":[\"DIRECT\"]}]}").view_of())?
-        let l_doc = codec.json_parse(std.bytes.of_str("{\"proxies\":[{\"name\":\"n1\",\"type\":\"vless\"},{\"name\":\"n2\",\"type\":\"vless\"}]}").view_of())?
-        let ldocs: Vec<codec.JsonVal> = [l_doc]
-        let (m1, ch1) = merge_mihomo_linked(move p_direct, ldocs.view_of())
+        let sp = enabled_linked_spec()
+        let empty: Vec<str> = []
+
+        // Direct match + inline proxy-provider payload injection (unrelated WARP-only provider untouched!)
+        let p_direct = codec.json_parse(std.bytes.of_str("{\"proxies\":[{\"name\":\"n1\",\"type\":\"vless\"},{\"name\":\"Reserve\",\"type\":\"vless\"}],\"proxy-providers\":{\"all\":{\"type\":\"inline\",\"payload\":[{\"name\":\"n1\",\"type\":\"vless\"}]},\"warp_only\":{\"type\":\"inline\",\"payload\":[{\"name\":\"WARP\",\"type\":\"wireguard\"}]},\"remote\":{\"type\":\"http\",\"url\":\"https://example.com\"}},\"proxy-groups\":[{\"name\":\"AUTO\",\"type\":\"url-test\",\"proxies\":[\"n1\"]},{\"name\":\"DIRECT_ONLY\",\"type\":\"select\",\"proxies\":[\"DIRECT\"]}]}").view_of())?
+        let l_doc = codec.json_parse(std.bytes.of_str("{\"proxies\":[{\"name\":\"n1\",\"type\":\"vless\"},{\"name\":\"n2\",\"type\":\"vless\",\"dialer-proxy\":\"n1\"},{\"name\":\"AUTO\",\"type\":\"vless\"},{\"name\":\"Reserve\",\"type\":\"vless\"}]}").view_of())?
+        let ldocs: Vec<(codec.JsonVal, str)> = [(l_doc.clone(), " 12 GB")]
+        let drops: Vec<str> = ["Reserve"]
+        let (m1, ch1) = merge_mihomo_linked_with_spec(move p_direct, ldocs.view_of(), sp.clone(), drops.view_of(), empty.view_of())
         assert ch1
         let s1 = codec.json_stringify_str(m1)
         assert s1.contains("\"n1 (2)\"")
         assert s1.contains("\"n2\"")
-        assert s1.contains("\"AUTO\",\"type\":\"url-test\",\"proxies\":[\"n1\",\"n1 (2)\",\"n2\"]")
-        assert s1.contains("\"DIRECT_ONLY\",\"type\":\"select\",\"proxies\":[\"DIRECT\"]")
+        assert s1.contains("\"AUTO (2)\"")
+        assert s1.contains("\"dialer-proxy\":\"n1 (2)\"")
+        // Duplicate dropped anchor "Reserve" was skipped (no "Reserve (2)"!)
+        assert !s1.contains("Reserve (2)")
+        assert s1.contains("\"all\":{\"type\":\"inline\",\"payload\":[{\"name\":\"n1\",\"type\":\"vless\"},{\"name\":\"n1 (2)\",\"type\":\"vless\"},{\"name\":\"n2\",\"type\":\"vless\",\"dialer-proxy\":\"n1 (2)\"},{\"name\":\"AUTO (2)\",\"type\":\"vless\"}]}")
+        assert s1.contains("\"warp_only\":{\"type\":\"inline\",\"payload\":[{\"name\":\"WARP\",\"type\":\"wireguard\"}]}")
+
+        // Inline-only Mihomo YAML classification + merging
+        let inline_yaml = std.bytes.of_str("proxy-providers:\n  sub:\n    type: inline\n    payload:\n      - name: p1\n        type: vless\n")
+        let cl = classify_body(inline_yaml.view_of())
+        assert cl.kind is .Mihomo
 
         // Fallback path: no group references primary proxies -> inserts into first select group
         let p_fb = codec.json_parse(std.bytes.of_str("{\"proxies\":[{\"name\":\"n1\",\"type\":\"vless\"}],\"proxy-groups\":[{\"name\":\"OTHER\",\"type\":\"url-test\",\"proxies\":[\"DIRECT\"]},{\"name\":\"MAIN\",\"type\":\"select\",\"proxies\":[\"DIRECT\"]}]}").view_of())?
-        let (m2, ch2) = merge_mihomo_linked(move p_fb, ldocs.view_of())
+        let (m2, ch2) = merge_mihomo_linked_with_spec(move p_fb, ldocs.view_of(), sp.clone(), drops.view_of(), empty.view_of())
         assert ch2
         let s2 = codec.json_stringify_str(m2)
-        assert s2.contains("\"MAIN\",\"type\":\"select\",\"proxies\":[\"DIRECT\",\"n1 (2)\",\"n2\"]")
+        assert s2.contains("\"MAIN\",\"type\":\"select\",\"proxies\":[\"DIRECT\",\"n1 (2)\",\"n2\",\"AUTO\"]")
+
+        // With append_traffic_left + position = Start + proxy_groups = false + replace_anchor protection
+        let sp_tl = enabled_linked_spec()
+        sp_tl.append_traffic_left = true
+        sp_tl.position = injector.LinkedMergePosition.Start
+        sp_tl.mihomo_proxy_groups = false
+        let repl_anchors: Vec<str> = ["n2"]
+        let p_pos = codec.json_parse(std.bytes.of_str("{\"proxies\":[{\"name\":\"n1\",\"type\":\"vless\"}],\"proxy-groups\":[{\"name\":\"AUTO\",\"type\":\"url-test\",\"proxies\":[\"n1\"]}]}").view_of())?
+        let (m3, ch3) = merge_mihomo_linked_with_spec(move p_pos, ldocs.view_of(), sp_tl, drops.view_of(), repl_anchors.view_of())
+        assert ch3
+        let s3 = codec.json_stringify_str(m3)
+        assert s3.contains("\"name\":\"n2\"")
+        assert !s3.contains("\"name\":\"n2 12 GB\"")
+        assert s3.contains("\"name\":\"n1 12 GB\"")
+        assert s3.contains("\"dialer-proxy\":\"n1 12 GB\"")
+        assert s3.contains("\"AUTO\",\"type\":\"url-test\",\"proxies\":[\"n1\"]")
+    }
+}
+
+test "linked_subs_xray_hosts_outbounds_chains_and_drop_anchors" {
+    provide { std.sys.Host } {
+        let sp = enabled_linked_spec()
+        sp.xray_hosts = true
+        sp.xray_outbounds = true
+        sp.append_traffic_left = true
+        sp.position = injector.LinkedMergePosition.Start
+        let drops: Vec<str> = ["DropMe"]
+        let empty: Vec<str> = []
+
+        // Primary has tag "relay" & "proxy"; linked1 has chained proxy -> relay (both colliding!) + templates;
+        // linked2 is "DropMe" (must NOT leak outbounds OR host into primary!).
+        let primary = codec.json_parse(std.bytes.of_str("[{\"remarks\":\"Main\",\"outbounds\":[{\"tag\":\"relay\",\"protocol\":\"vless\",\"settings\":{\"address\":\"1.1.1.1\",\"port\":443}},{\"tag\":\"proxy\",\"protocol\":\"vless\",\"settings\":{\"address\":\"1.1.1.2\",\"port\":443}}]}]").view_of())?
+        let linked1 = codec.json_parse(std.bytes.of_str("[{\"remarks\":\"Linked1\",\"outbounds\":[{\"tag\":\"relay\",\"protocol\":\"vless\",\"settings\":{\"vnext\":[{\"address\":\"2.2.2.1\",\"port\":443,\"users\":[{\"id\":\"11111111-1111-1111-1111-111111111111\"}]}]}},{\"tag\":\"proxy\",\"protocol\":\"vless\",\"proxySettings\":{\"tag\":\"relay\"},\"streamSettings\":{\"sockopt\":{\"dialerProxy\":\"relay\"}},\"settings\":{\"address\":\"2.2.2.2\",\"port\":443}},{\"tag\":\"tpl-vnext\",\"protocol\":\"vless\",\"settings\":{\"vnext\":[{\"users\":[{\"id\":\"00000000-0000-0000-0000-000000000000\"}]}]}},{\"tag\":\"tpl-flat\",\"protocol\":\"vless\",\"settings\":{\"id\":\"00000000-0000-0000-0000-000000000000\"}},{\"tag\":\"tpl-dummy\",\"protocol\":\"trojan\",\"settings\":{\"servers\":[{\"address\":\"0.0.0.0\",\"port\":1}]}},{\"tag\":\"direct\",\"protocol\":\"freedom\"}]}]").view_of())?
+        let linked2 = codec.json_parse(std.bytes.of_str("[{\"remarks\":\"DropMe\",\"outbounds\":[{\"tag\":\"secret-node\",\"protocol\":\"vless\",\"settings\":{\"address\":\"3.3.3.3\",\"port\":443}}]}]").view_of())?
+        let ldocs: Vec<(codec.JsonVal, str)> = [(linked1, " 42.5 GB"), (linked2, " 10 GB")]
+        let (merged, ch) = merge_xray_linked_with_spec(move primary, ldocs.view_of(), sp, drops.view_of(), empty.view_of())
+        assert ch
+        let .Arr(items) = merged else { assert false; return () }
+        // Only Linked1 + Main (DropMe was completely excluded!)
+        assert items.len() == 2u64
+        let l1_s = codec.json_stringify_str(items[0])
+        let main_s = codec.json_stringify_str(items[1])
+        assert l1_s.contains("\"remarks\":\"Linked1 42.5 GB\"")
+        // DropMe did NOT leak into hosts OR into Main's outbounds
+        assert !main_s.contains("secret-node")
+        assert !l1_s.contains("DropMe")
+        // Main received relay-2 and proxy-2 with chain references rewritten to relay-2!
+        assert main_s.contains("\"tag\":\"relay-2\"")
+        assert main_s.contains("\"tag\":\"proxy-2\"")
+        assert main_s.contains("\"proxySettings\":{\"tag\":\"relay-2\"}")
+        assert main_s.contains("\"dialerProxy\":\"relay-2\"")
+        assert !main_s.contains("tpl-vnext")
+        assert !main_s.contains("tpl-flat")
+        assert !main_s.contains("tpl-dummy")
+        assert !main_s.contains("\"tag\":\"direct\"")
+        // Linked1 was NOT mutated with renamed outbounds
+        assert !l1_s.contains("proxy-2")
+    }
+}
+
+test "linked_subs_singbox_detour_rewrite_and_positions" {
+    provide { std.sys.Host } {
+        let sp = enabled_linked_spec()
+        sp.append_traffic_left = true
+        let empty: Vec<str> = []
+
+        let p_sb = codec.json_parse(std.bytes.of_str("{\"outbounds\":[{\"type\":\"selector\",\"tag\":\"proxy\",\"outbounds\":[\"relay\"]},{\"type\":\"vless\",\"tag\":\"relay\",\"server\":\"1.1.1.1\",\"server_port\":443}]}").view_of())?
+        let l_sb = codec.json_parse(std.bytes.of_str("{\"outbounds\":[{\"type\":\"vless\",\"tag\":\"relay\",\"server\":\"2.2.2.2\",\"server_port\":443},{\"type\":\"vless\",\"tag\":\"exit\",\"detour\":\"relay\",\"server\":\"3.3.3.3\",\"server_port\":443}]}").view_of())?
+        let ldocs: Vec<(codec.JsonVal, str)> = [(l_sb, " 5 GB")]
+        let (msb, ch) = merge_singbox_linked_with_spec(move p_sb, ldocs.view_of(), sp, empty.view_of(), empty.view_of())
+        assert ch
+        let s = codec.json_stringify_str(msb)
+        assert s.contains("\"tag\":\"relay 5 GB\"")
+        assert s.contains("\"detour\":\"relay 5 GB\"")
+
+        assert compute_insert_index(0u64, injector.LinkedMergePosition.Start) == 0u64
+        assert compute_insert_index(1u64, injector.LinkedMergePosition.Start) == 0u64
+        assert compute_insert_index(1u64, injector.LinkedMergePosition.UpperMiddle) == 1u64
+        assert compute_insert_index(1u64, injector.LinkedMergePosition.Middle) == 1u64
+        assert compute_insert_index(1u64, injector.LinkedMergePosition.End) == 1u64
+        assert compute_insert_index(4u64, injector.LinkedMergePosition.UpperMiddle) == 1u64
+        assert compute_insert_index(4u64, injector.LinkedMergePosition.Middle) == 2u64
+    }
+}
+
+test "linked_subs_traffic_left_exclude_uri_and_yaml_validation" {
+    provide { std.sys.Host } {
+        let empty: Vec<str> = []
+        assert extract_traffic_left_suffix("Content-Type: text/yaml\r\nTraffic-Left: 42.5 GB\r\n") == " 42.5 GB"
+        assert extract_traffic_left_suffix("traffic-left: 0 GB\r\n") == ""
+        assert extract_traffic_left_suffix("traffic-left: 0,0\r\n") == ""
+        assert extract_traffic_left_suffix("X-Other: 1\r\n") == ""
+
+        let excl: Vec<str> = ["abc123: HWID-1 ", "whole-sub"]
+        assert is_linked_merge_excluded(excl.view_of(), "abc123", "hwid-1")
+        assert is_linked_merge_excluded(excl.view_of(), "abc123", "HWID-1")
+        assert !is_linked_merge_excluded(excl.view_of(), "abc123", "hwid-2")
+        assert !is_linked_merge_excluded(excl.view_of(), "abc123", "")
+        assert is_linked_merge_excluded(excl.view_of(), "whole-sub", "")
+
+        let sp = enabled_linked_spec()
+        sp.append_traffic_left = true
+        sp.position = injector.LinkedMergePosition.Start
+        let u1 = std.enc.base64_str(std.bytes.of_str("vless://a@1.1.1.1:443#Main\n").view_of(), std.enc.Base64.Standard)
+        let u2 = std.enc.base64_str(std.bytes.of_str("vless://b@2.2.2.2:443#Node%FF\nvless://c@3.3.3.3:443\nvless://d@4.4.4.4:443#DropMe\n").view_of(), std.enc.Base64.Standard)
+        let linked_u: Vec<LinkedSubInput> = [LinkedSubInput { body: std.bytes.of_str(u2), traffic_left_suffix: " 15 GB" }]
+        let drops: Vec<str> = ["DropMe"]
+        let (mu, chu) = merge_linked_bodies_with_spec(std.bytes.of_str(u1).view_of(), linked_u.view_of(), sp, drops.view_of(), empty.view_of())
+        assert chu
+        let dec = std.enc.base64_decode_vec(mu.view_of(), std.enc.Base64.Standard)?
+        let dstr = std.text.from_utf8_slice(dec.view_of())?
+        assert dstr.contains("vless://b@2.2.2.2:443#Node%FF%2015%20GB\n")
+        assert dstr.contains("vless://c@3.3.3.3:443#15%20GB\n")
+        assert !dstr.contains("DropMe")
+
+        let empty_yml = "linked_subs:\n"
+        let parsed_empty = injector.parse_injector_spec_bytes(std.bytes.of_str(empty_yml).view_of())?
+        assert !parsed_empty.linked_subs.configured
+        assert !parsed_empty.linked_subs.enabled
+
+        let legacy_on = resolve_linked_subs_spec(parsed_empty.clone(), true)
+        assert legacy_on.enabled
+        assert !legacy_on.mihomo_inline_providers
+        let legacy_off = resolve_linked_subs_spec(parsed_empty, false)
+        assert !legacy_off.enabled
+
+        let yml = "linked_subs:\n  enabled: true\n  position: upper_middle\n  append_traffic_left: true\n  exclude: \"sub1:hw1\"\n  xray:\n    hosts: true\n    outbounds: true\n  mihomo:\n    enabled: true\n    proxy_groups: false\n    inline_providers: true\n  singbox:\n    enabled: false\n  base64:\n    enabled: true\n"
+        let parsed = injector.parse_injector_spec_bytes(std.bytes.of_str(yml).view_of())?
+        assert parsed.linked_subs.configured
+        assert parsed.linked_subs.enabled
+        assert parsed.linked_subs.position is .UpperMiddle
+        assert parsed.linked_subs.append_traffic_left
+        assert parsed.linked_subs.exclude.len() == 1u64
+        assert !parsed.linked_subs.singbox_enabled
+        assert !is_format_enabled_for_linked(CoreKind.SingBox, parsed.linked_subs)
+        assert is_format_enabled_for_linked(CoreKind.Mihomo, parsed.linked_subs)
+
+        let bad_pos = try {
+            let _ = injector.parse_injector_spec_bytes(std.bytes.of_str("linked_subs:\n  enabled: true\n  position: bogus\n").view_of())?
+            false
+        } catch {
+            _ => true
+        }
+        assert bad_pos
+
+        let bad_excl = try {
+            let _ = injector.parse_injector_spec_bytes(std.bytes.of_str("linked_subs:\n  enabled: true\n  exclude:\n    - sub: hw\n").view_of())?
+            false
+        } catch {
+            _ => true
+        }
+        assert bad_excl
     }
 }

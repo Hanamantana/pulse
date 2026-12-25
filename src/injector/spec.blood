@@ -54,6 +54,46 @@ pub enum CheckerMode {
     Builtin,
 }
 
+@derive(Copy, std.Eq, std.Show)
+pub enum LinkedMergePosition {
+    Start,
+    UpperMiddle,
+    Middle,
+    End,
+}
+
+pub struct LinkedSubsSpec {
+    pub configured: bool,
+    pub enabled: bool,
+    pub position: LinkedMergePosition,
+    pub append_traffic_left: bool,
+    pub exclude: Vec<str>,
+    pub xray_hosts: bool,
+    pub xray_outbounds: bool,
+    pub mihomo_enabled: bool,
+    pub mihomo_proxy_groups: bool,
+    pub mihomo_inline_providers: bool,
+    pub singbox_enabled: bool,
+    pub base64_enabled: bool,
+}
+
+pub fn LinkedSubsSpec.default_disabled() -> LinkedSubsSpec {
+    LinkedSubsSpec {
+        configured: false,
+        enabled: false,
+        position: LinkedMergePosition.End,
+        append_traffic_left: false,
+        exclude: [],
+        xray_hosts: true,
+        xray_outbounds: false,
+        mihomo_enabled: true,
+        mihomo_proxy_groups: true,
+        mihomo_inline_providers: true,
+        singbox_enabled: true,
+        base64_enabled: true,
+    }
+}
+
 pub struct BuiltinCheckSpec {
     pub interval_secs: u64,
     pub timeout_ms: u64,
@@ -142,6 +182,7 @@ pub struct HostMountSpec {
 pub struct InjectorSpec {
     pub sources: Vec<SourceSpec>,
     pub hosts: Vec<HostMountSpec>,
+    pub linked_subs: LinkedSubsSpec,
     pub needed_squads: Vec<str>,
     pub needs_trust: bool,
     pub has_append_mounts: bool,
@@ -153,6 +194,7 @@ pub fn InjectorSpec.empty() -> InjectorSpec {
     InjectorSpec {
         sources: [],
         hosts: [],
+        linked_subs: LinkedSubsSpec.default_disabled(),
         needed_squads: [],
         needs_trust: false,
         has_append_mounts: false,
@@ -162,7 +204,7 @@ pub fn InjectorSpec.empty() -> InjectorSpec {
 }
 
 pub fn InjectorSpec.is_empty(spec: InjectorSpec) -> bool {
-    spec.hosts.len() == 0u64
+    spec.hosts.len() == 0u64 && !spec.linked_subs.enabled
 }
 
 pub fn InjectorSpec.find_source(spec: InjectorSpec, name: str) -> Option<SourceSpec> {
@@ -743,7 +785,115 @@ priv fn parse_host_entry(hf: [codec.JsonField], sources: [SourceSpec]) -> HostMo
     }
 }
 
-priv fn finalize_spec(move sources: Vec<SourceSpec>, move hosts: Vec<HostMountSpec>) -> InjectorSpec {
+priv fn parse_exclude_list(v: Option<view codec.JsonVal>) -> Vec<str> fails { InjectorError } {
+    let out: Vec<str> = []
+    let .Some(val) = v else { return out }
+    match val {
+        .Null => return out,
+        .Str(s) => {
+            let t = s.trim()
+            if !t.is_empty() { out.push(t) }
+            return out
+        },
+        .Num(s) => {
+            let t = s.trim()
+            if !t.is_empty() { out.push(t) }
+            return out
+        },
+        .Arr(arr) => {
+            for item in arr {
+                match item {
+                    .Str(s) => {
+                        let t = s.trim()
+                        if !t.is_empty() { out.push(t) }
+                    },
+                    .Num(s) => {
+                        let t = s.trim()
+                        if !t.is_empty() { out.push(t) }
+                    },
+                    _ => fail InjectorError { message: "'linked_subs.exclude' entries must be strings (quote 'shortUuid:hwid' in YAML)" },
+                }
+            }
+            return out
+        },
+        _ => fail InjectorError { message: "'linked_subs.exclude' must be a list of strings" },
+    }
+}
+
+priv fn parse_linked_subs_section(lsf: [codec.JsonField]) -> LinkedSubsSpec fails { InjectorError } {
+    let spec = LinkedSubsSpec.default_disabled()
+    spec.configured = true
+    spec.enabled = parse_json_bool_opt(codec.json_obj_get(lsf, "enabled"), false)
+    if codec.json_obj_get(lsf, "position") is .Some(pv) {
+        match pv {
+            .Null => (),
+            .Str(pos) => {
+                let lp = netutil.ascii_lower(pos.trim())
+                if lp == "start" {
+                    spec.position = LinkedMergePosition.Start
+                } else if lp == "upper_middle" || lp == "upper-middle" {
+                    spec.position = LinkedMergePosition.UpperMiddle
+                } else if lp == "middle" {
+                    spec.position = LinkedMergePosition.Middle
+                } else if lp == "end" || lp.is_empty() {
+                    spec.position = LinkedMergePosition.End
+                } else {
+                    fail InjectorError { message: "invalid 'linked_subs.position': '$pos' (expected start, upper_middle, middle, or end)" }
+                }
+            },
+            _ => fail InjectorError { message: "'linked_subs.position' must be a string" },
+        }
+    }
+    spec.append_traffic_left = parse_json_bool_opt(codec.json_obj_get(lsf, "append_traffic_left"), false)
+    spec.exclude = parse_exclude_list(codec.json_obj_get(lsf, "exclude"))?
+
+    if codec.json_obj_get(lsf, "xray") is .Some(xv) {
+        match xv {
+            .Obj(xf) => {
+                spec.xray_hosts = parse_json_bool_opt(codec.json_obj_get(xf.view_of(), "hosts"), true)
+                spec.xray_outbounds = parse_json_bool_opt(codec.json_obj_get(xf.view_of(), "outbounds"), false)
+            },
+            .Null => (),
+            _ => fail InjectorError { message: "'linked_subs.xray' must be an object" },
+        }
+    }
+    if codec.json_obj_get(lsf, "mihomo") is .Some(mv) {
+        match mv {
+            .Obj(mf) => {
+                spec.mihomo_enabled = parse_json_bool_opt(codec.json_obj_get(mf.view_of(), "enabled"), true)
+                spec.mihomo_proxy_groups = parse_json_bool_opt(codec.json_obj_get(mf.view_of(), "proxy_groups"), true)
+                spec.mihomo_inline_providers = parse_json_bool_opt(codec.json_obj_get(mf.view_of(), "inline_providers"), true)
+            },
+            .Null => (),
+            _ => fail InjectorError { message: "'linked_subs.mihomo' must be an object" },
+        }
+    }
+    if codec.json_obj_get(lsf, "singbox") is .Some(sbv) {
+        match sbv {
+            .Obj(sbf) => {
+                spec.singbox_enabled = parse_json_bool_opt(codec.json_obj_get(sbf.view_of(), "enabled"), true)
+            },
+            .Null => (),
+            _ => fail InjectorError { message: "'linked_subs.singbox' must be an object" },
+        }
+    }
+    if codec.json_obj_get(lsf, "base64") is .Some(b64v) {
+        match b64v {
+            .Obj(b64f) => {
+                spec.base64_enabled = parse_json_bool_opt(codec.json_obj_get(b64f.view_of(), "enabled"), true)
+            },
+            .Null => (),
+            _ => fail InjectorError { message: "'linked_subs.base64' must be an object" },
+        }
+    }
+    spec
+}
+
+priv fn finalize_spec(
+    move sources: Vec<SourceSpec>,
+    move hosts: Vec<HostMountSpec>,
+    move linked_subs: LinkedSubsSpec,
+) -> InjectorSpec {
     let needed_squads: Vec<str> = []
     let needs_trust = false
     let has_append = false
@@ -781,6 +931,7 @@ priv fn finalize_spec(move sources: Vec<SourceSpec>, move hosts: Vec<HostMountSp
     InjectorSpec {
         sources: sources,
         hosts: hosts,
+        linked_subs: linked_subs,
         needed_squads: needed_squads,
         needs_trust: needs_trust,
         has_append_mounts: has_append,
@@ -825,7 +976,18 @@ pub fn parse_injector_spec_bytes(raw: [u8]) -> InjectorSpec needs { std.sys.Fs }
         }
     }
 
-    finalize_spec(move sources, move hosts)
+    let linked_subs = LinkedSubsSpec.default_disabled()
+    if codec.json_obj_get(top.view_of(), "linked_subs") is .Some(lsv) {
+        match lsv {
+            .Obj(lsf) => {
+                linked_subs = parse_linked_subs_section(lsf.view_of())?
+            },
+            .Null => (),
+            _ => fail InjectorError { message: "'linked_subs' must be an object" },
+        }
+    }
+
+    finalize_spec(move sources, move hosts, move linked_subs)
 }
 
 pub struct FileStatStamp {

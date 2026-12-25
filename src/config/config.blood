@@ -190,7 +190,7 @@ pub fn Config.from_env() -> Config needs { std.sys.Env } fails { ConfigError } {
 
     let log_level = netutil.ascii_lower(env_or("LOG_LEVEL", "info"))
     let expose_json = env_bool("EXPOSE_JSON", true)
-    let merge_linked_subs = env_bool("MERGE_LINKED_SUBS", true)
+    let merge_linked_subs = env_bool("MERGE_LINKED_SUBS", false)
     let injectors_file = env_or("INJECTORS_FILE", "")
     let subpage_uuid = env_or("SUBPAGE_CONFIG_UUID", "")
     let page_tpl = env_or("PAGE_TEMPLATE_FILE", "")

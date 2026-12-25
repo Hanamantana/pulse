@@ -1,5 +1,39 @@
 namespace subscription;
 
+priv const MAX_XRAY_EXPANDED_OUTBOUNDS: u64 = 4096u64
+priv const MAX_LINKED_MERGED_BYTES: u64 = 16_777_216u64
+
+pub struct LinkedSubInput {
+    pub body: Vec<u8>,
+    pub traffic_left_suffix: str,
+}
+
+pub fn resolve_linked_subs_spec(spec: injector.InjectorSpec, legacy_env: bool) -> injector.LinkedSubsSpec {
+    if spec.linked_subs.configured {
+        return spec.linked_subs.clone()
+    }
+    if legacy_env {
+        let ls = injector.LinkedSubsSpec.default_disabled()
+        ls.enabled = true
+        // Preserve legacy behavior when enabled via MERGE_LINKED_SUBS=true without YAML config.
+        ls.mihomo_inline_providers = false
+        return ls
+    }
+    injector.LinkedSubsSpec.default_disabled()
+}
+
+pub fn is_format_enabled_for_linked(kind: CoreKind, spec: injector.LinkedSubsSpec) -> bool {
+    if !spec.enabled {
+        return false
+    }
+    match kind {
+        .Xray => spec.xray_hosts || spec.xray_outbounds,
+        .Mihomo => spec.mihomo_enabled,
+        .SingBox => spec.singbox_enabled,
+        .Opaque => spec.base64_enabled,
+    }
+}
+
 priv fn make_unique_name(base: str, mut used: std.SecureMap<str, bool>) -> str {
     if used.get_view(base).is_none() {
         used.insert(base.clone(), true)
@@ -19,51 +53,648 @@ priv fn make_unique_name(base: str, mut used: std.SecureMap<str, bool>) -> str {
     }
 }
 
-pub fn merge_xray_linked(move primary: codec.JsonVal, linked_docs: [codec.JsonVal]) -> (codec.JsonVal, bool) needs { std.sys.Random } {
-    let arr = match move primary {
-        .Arr(items) => items,
-        other => return (other, false),
+priv fn make_unique_tag(base: str, mut used: std.SecureMap<str, bool>) -> str {
+    if used.get_view(base).is_none() {
+        used.insert(base.clone(), true)
+        return base.clone()
     }
-    let used_remarks: std.SecureMap<str, bool> = netutil.secure_map_new<bool>()
-    for item in arr {
-        if item is .Obj(fs) {
-            if codec.json_obj_get_str(fs.view_of(), "remarks") is .Some(rem) {
-                used_remarks.insert(rem, true)
+    let n: u64 = 2u64
+    loop {
+        let cand = "$base-$n"
+        if used.get_view(cand).is_none() {
+            used.insert(cand.clone(), true)
+            return cand
+        }
+        n += 1u64
+        if n > 10_000u64 {
+            return cand
+        }
+    }
+}
+
+priv fn matches_any_anchor(name: str, anchor_names: [str]) -> bool {
+    if name.is_empty() || anchor_names.len == 0u64 {
+        return false
+    }
+    for an in anchor_names {
+        if !an.is_empty() && netutil.ascii_eq_ignore_case(an, name) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_zero_numeric_prefix(val: str) -> bool {
+    let bs = std.bytes.of_str(val.trim())
+    let i = 0u64
+    let saw_digit = false
+    let saw_nonzero = false
+    while i < bs.len() {
+        let b = bs[i]
+        if b >= '0' && b <= '9' {
+            saw_digit = true
+            if b != '0' {
+                saw_nonzero = true
+            }
+            i += 1u64
+        } else if b == '.' || b == ',' {
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    saw_digit && !saw_nonzero
+}
+
+pub fn extract_traffic_left_suffix(extra_headers: str) -> str {
+    for line in extra_headers.lines() {
+        let t = line.trim()
+        if t.is_empty() { continue }
+        let bs = std.bytes.of_str(t)
+        let colon = bs.len()
+        for i in 0u64..bs.len() {
+            if bs[i] == ':' {
+                colon = i
+                break
+            }
+        }
+        if colon >= bs.len() { continue }
+        let name = std.text.from_utf8_slice(bs.view_of()[0u64..colon]) catch { std.Malformed { .. } => "" }
+        if !netutil.ascii_eq_ignore_case(name.trim(), "traffic-left") {
+            continue
+        }
+        let val = (std.text.from_utf8_slice(bs.view_of()[colon + 1u64..bs.len()]) catch { std.Malformed { .. } => "" }).trim()
+        if val.is_empty() || is_zero_numeric_prefix(val) {
+            return ""
+        }
+        return " $val"
+    }
+    ""
+}
+
+pub fn is_linked_merge_excluded(exclude: [str], short_uuid: str, hwid: str) -> bool {
+    if exclude.len == 0u64 || short_uuid.is_empty() {
+        return false
+    }
+    let hwid_trimmed = hwid.trim()
+    for entry in exclude {
+        let t = entry.trim()
+        if t.is_empty() { continue }
+        let bs = std.bytes.of_str(t)
+        let colon = bs.len()
+        for i in 0u64..bs.len() {
+            if bs[i] == ':' {
+                colon = i
+                break
+            }
+        }
+        if colon < bs.len() {
+            let eu = (std.text.from_utf8_slice(bs.view_of()[0u64..colon]) catch { std.Malformed { .. } => "" }).trim()
+            let eh = (std.text.from_utf8_slice(bs.view_of()[colon + 1u64..bs.len()]) catch { std.Malformed { .. } => "" }).trim()
+            if eu == short_uuid && !hwid_trimmed.is_empty() && !eh.is_empty() && netutil.ascii_eq_ignore_case(eh, hwid_trimmed) {
+                return true
+            }
+        } else if t == short_uuid {
+            return true
+        }
+    }
+    false
+}
+
+priv fn compute_insert_index(cur_len: u64, pos: injector.LinkedMergePosition) -> u64 {
+    match pos {
+        .Start => 0u64,
+        .UpperMiddle => {
+            if cur_len == 0u64 {
+                0u64
+            } else {
+                let idx = cur_len / 3u64
+                if idx < 1u64 { 1u64 } else { idx }
+            }
+        },
+        .Middle => {
+            if cur_len == 0u64 {
+                0u64
+            } else if cur_len == 1u64 {
+                1u64
+            } else {
+                cur_len / 2u64
+            }
+        },
+        .End => cur_len,
+    }
+}
+
+priv fn insert_json_at_position(
+    move current: Vec<codec.JsonVal>,
+    move items: Vec<codec.JsonVal>,
+    pos: injector.LinkedMergePosition,
+) -> Vec<codec.JsonVal> {
+    if items.len() == 0u64 {
+        return current
+    }
+    let idx = compute_insert_index(current.len(), pos)
+    if idx >= current.len() {
+        current.append_move(move items)
+        return current
+    }
+    let out: Vec<codec.JsonVal> = []
+    let i = 0u64
+    let cur_len = current.len()
+    while i < idx {
+        out.push(std.mem.replace(mut current[i], codec.JsonVal.Null))
+        i += 1u64
+    }
+    out.append_move(move items)
+    while i < cur_len {
+        out.push(std.mem.replace(mut current[i], codec.JsonVal.Null))
+        i += 1u64
+    }
+    out
+}
+
+priv fn insert_str_at_position(
+    move current: Vec<str>,
+    move items: Vec<str>,
+    pos: injector.LinkedMergePosition,
+) -> Vec<str> {
+    if items.len() == 0u64 {
+        return current
+    }
+    let idx = compute_insert_index(current.len(), pos)
+    if idx >= current.len() {
+        current.append_move(move items)
+        return current
+    }
+    let out: Vec<str> = []
+    let i = 0u64
+    let cur_len = current.len()
+    while i < idx {
+        out.push(current[i].clone())
+        i += 1u64
+    }
+    out.append_move(move items)
+    while i < cur_len {
+        out.push(current[i].clone())
+        i += 1u64
+    }
+    out
+}
+
+priv fn is_filtered_xray_outbound_proto(proto: str) -> bool {
+    let lp = netutil.ascii_lower(proto)
+    lp == "blackhole" || lp == "dns" || lp == "freedom" || lp == "loopback"
+}
+
+priv fn is_dummy_addr_port(fields: [codec.JsonField]) -> bool {
+    if codec.json_obj_get_str(fields, "address") is .Some(addr) {
+        if addr == "0.0.0.0" || addr == "::" || addr == "::0" {
+            let port = codec.json_obj_get_u64(fields, "port") ?? 0u64
+            if port <= 1u64 {
+                return true
             }
         }
     }
-    let changed = false
-    for ldoc in linked_docs {
-        match ldoc {
-            .Arr(litems) => {
-                for li in litems {
-                    if li is .Obj(lfs) {
-                        let mfs = lfs.clone()
-                        if codec.json_obj_get_str(mfs.view_of(), "remarks") is .Some(rem) {
-                            let uniq = make_unique_name(rem, mut used_remarks)
-                            codec.json_obj_set(mut mfs, "remarks", codec.JsonVal.Str(uniq))
+    false
+}
+
+priv fn is_template_xray_outbound(ob_fields: [codec.JsonField]) -> bool {
+    let .Some(.Obj(settings)) = codec.json_obj_get(ob_fields, "settings") else {
+        return false
+    }
+    if codec.json_obj_get_str(settings.view_of(), "id") is .Some(uid) {
+        if uid == "00000000-0000-0000-0000-000000000000" {
+            return true
+        }
+    }
+    if is_dummy_addr_port(settings.view_of()) {
+        return true
+    }
+    if codec.json_obj_get(settings.view_of(), "vnext") is .Some(.Arr(vnext)) {
+        for entry in vnext {
+            if entry is .Obj(efs) {
+                if is_dummy_addr_port(efs.view_of()) {
+                    return true
+                }
+                if codec.json_obj_get(efs.view_of(), "users") is .Some(.Arr(users)) {
+                    for u in users {
+                        if u is .Obj(ufs) {
+                            if codec.json_obj_get_str(ufs.view_of(), "id") is .Some(uid) {
+                                if uid == "00000000-0000-0000-0000-000000000000" {
+                                    return true
+                                }
+                            }
                         }
-                        arr.push(codec.JsonVal.Obj(mfs))
-                        changed = true
+                    }
+                }
+            }
+        }
+    }
+    if codec.json_obj_get(settings.view_of(), "servers") is .Some(.Arr(servers)) {
+        for entry in servers {
+            if entry is .Obj(efs) {
+                if is_dummy_addr_port(efs.view_of()) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn collect_xray_outbounds_from_cfg(
+    cfs: [codec.JsonField],
+    drop_anchors: [str],
+    replace_anchors: [str],
+    mut seen_bodies: std.SecureMap<str, bool>,
+    mut out_groups: Vec<Vec<(codec.JsonVal, str)>>,
+    mut total_count: u64,
+    mut total_bytes: u64,
+) {
+    if codec.json_obj_get_str(cfs, "remarks") is .Some(rem) {
+        if matches_any_anchor(rem, drop_anchors) || matches_any_anchor(rem, replace_anchors) {
+            return ()
+        }
+    }
+    let grp: Vec<(codec.JsonVal, str)> = []
+    if codec.json_obj_get(cfs, "outbounds") is .Some(.Arr(obs)) {
+        for ob in obs {
+            if ob is .Obj(ofs) {
+                let proto = codec.json_obj_get_str(ofs.view_of(), "protocol") ?? ""
+                if proto.is_empty() || is_filtered_xray_outbound_proto(proto) {
+                    continue
+                }
+                if is_template_xray_outbound(ofs.view_of()) {
+                    continue
+                }
+                let tag = codec.json_obj_get_str(ofs.view_of(), "tag") ?? ""
+                if !tag.is_empty() && (matches_any_anchor(tag, drop_anchors) || matches_any_anchor(tag, replace_anchors)) {
+                    continue
+                }
+                let sig = codec.json_stringify_str(ob)
+                if seen_bodies.get_view(sig) is .Some(_) {
+                    continue
+                }
+                seen_bodies.insert(sig.clone(), true)
+                total_count += 1u64
+                total_bytes += sig.len()
+                grp.push((ob.clone(), sig))
+            }
+        }
+    }
+    if grp.len() > 0u64 {
+        out_groups.push(move grp)
+    }
+}
+
+priv fn collect_xray_extra_outbounds(
+    linked_docs: [(codec.JsonVal, str)],
+    drop_anchors: [str],
+    replace_anchors: [str],
+) -> (Vec<Vec<(codec.JsonVal, str)>>, u64, u64) needs { std.sys.Random } {
+    let seen_bodies: std.SecureMap<str, bool> = netutil.secure_map_new<bool>()
+    let out_groups: Vec<Vec<(codec.JsonVal, str)>> = []
+    let total_count = 0u64
+    let total_bytes = 0u64
+    for pair in linked_docs {
+        match pair.0 {
+            .Arr(items) => {
+                for it in items {
+                    if it is .Obj(cfs) {
+                        collect_xray_outbounds_from_cfg(
+                            cfs.view_of(),
+                            drop_anchors,
+                            replace_anchors,
+                            mut seen_bodies,
+                            mut out_groups,
+                            mut total_count,
+                            mut total_bytes,
+                        )
                     }
                 }
             },
-            .Obj(lfs) => {
-                let mfs = lfs.clone()
-                if codec.json_obj_get_str(mfs.view_of(), "remarks") is .Some(rem) {
-                    let uniq = make_unique_name(rem, mut used_remarks)
-                    codec.json_obj_set(mut mfs, "remarks", codec.JsonVal.Str(uniq))
-                }
-                arr.push(codec.JsonVal.Obj(mfs))
-                changed = true
+            .Obj(cfs) => {
+                collect_xray_outbounds_from_cfg(
+                    cfs.view_of(),
+                    drop_anchors,
+                    replace_anchors,
+                    mut seen_bodies,
+                    mut out_groups,
+                    mut total_count,
+                    mut total_bytes,
+                )
             },
             _ => (),
         }
     }
+    (out_groups, total_count, total_bytes)
+}
+
+priv fn rewrite_xray_outbound_chain_refs(
+    mut mfs: Vec<codec.JsonField>,
+    rename_map: std.SecureMap<str, str>,
+) {
+    // Rewrite proxySettings.tag
+    let ps_taken = codec.json_obj_take(mut mfs, "proxySettings")
+    match move ps_taken {
+        .Some(psv) => match move psv {
+            .Obj(psfs) => {
+                if codec.json_obj_get_str(psfs.view_of(), "tag") is .Some(ptag) {
+                    if rename_map.get_view(ptag) is .Some(new_tag) {
+                        codec.json_obj_set(mut psfs, "tag", codec.JsonVal.Str(new_tag.to_owned()))
+                    }
+                }
+                codec.json_obj_set(mut mfs, "proxySettings", codec.JsonVal.Obj(psfs))
+            },
+            other => codec.json_obj_set(mut mfs, "proxySettings", move other),
+        },
+        .None => (),
+    }
+    // Rewrite streamSettings.sockopt.dialerProxy
+    let ss_taken = codec.json_obj_take(mut mfs, "streamSettings")
+    match move ss_taken {
+        .Some(ssv) => match move ssv {
+            .Obj(ssfs) => {
+                let so_taken = codec.json_obj_take(mut ssfs, "sockopt")
+                match move so_taken {
+                    .Some(sov) => match move sov {
+                        .Obj(sofs) => {
+                            if codec.json_obj_get_str(sofs.view_of(), "dialerProxy") is .Some(dp) {
+                                if rename_map.get_view(dp) is .Some(new_dp) {
+                                    codec.json_obj_set(mut sofs, "dialerProxy", codec.JsonVal.Str(new_dp.to_owned()))
+                                }
+                            }
+                            codec.json_obj_set(mut ssfs, "sockopt", codec.JsonVal.Obj(sofs))
+                        },
+                        other => codec.json_obj_set(mut ssfs, "sockopt", move other),
+                    },
+                    .None => (),
+                }
+                codec.json_obj_set(mut mfs, "streamSettings", codec.JsonVal.Obj(ssfs))
+            },
+            other => codec.json_obj_set(mut mfs, "streamSettings", move other),
+        },
+        .None => (),
+    }
+}
+
+pub fn merge_xray_linked_with_spec(
+    move primary: codec.JsonVal,
+    linked_docs: [(codec.JsonVal, str)],
+    spec: injector.LinkedSubsSpec,
+    drop_anchors: [str],
+    replace_anchors: [str],
+) -> (codec.JsonVal, bool) needs { std.sys.Random } {
+    if !spec.xray_hosts && !spec.xray_outbounds {
+        return (primary, false)
+    }
+    let arr = match move primary {
+        .Arr(items) => items,
+        other => return (other, false),
+    }
+    let changed = false
+
+    // Step 1: inject linked outbounds into PRIMARY configs only (before linked hosts are added,
+    // so linked configs never inject their own outbounds into themselves).
+    if spec.xray_outbounds {
+        let (extra_groups, extra_count, extra_bytes) = collect_xray_extra_outbounds(linked_docs, drop_anchors, replace_anchors)
+        let projected_count = arr.len() * extra_count
+        let projected_bytes = arr.len() * extra_bytes
+        if extra_count > 0u64 && projected_count <= MAX_XRAY_EXPANDED_OUTBOUNDS && projected_bytes <= MAX_LINKED_MERGED_BYTES {
+            for i in 0u64..arr.len() {
+                let item = std.mem.replace(mut arr[i], codec.JsonVal.Null)
+                match move item {
+                    .Obj(cfs) => {
+                        let obs_taken = codec.json_obj_take(mut cfs, "outbounds")
+                        match move obs_taken {
+                            .Some(ov) => match move ov {
+                                .Arr(obs) => {
+                                    let main_tags: std.SecureMap<str, bool> = netutil.secure_map_new<bool>()
+                                    let main_sigs: std.SecureMap<str, bool> = netutil.secure_map_new<bool>()
+                                    for mo in obs {
+                                        main_sigs.insert(codec.json_stringify_str(mo), true)
+                                        if mo is .Obj(mofs) {
+                                            if codec.json_obj_get_str(mofs.view_of(), "tag") is .Some(t) {
+                                                if !t.is_empty() {
+                                                    main_tags.insert(t, true)
+                                                }
+                                            }
+                                        }
+                                    }
+                                    for grp in extra_groups {
+                                        let cfg_rename: std.SecureMap<str, str> = netutil.secure_map_new<str>()
+                                        let added_here: Vec<codec.JsonVal> = []
+                                        for ep in grp {
+                                            if main_sigs.get_view(ep.1) is .Some(_) {
+                                                continue
+                                            }
+                                            if ep.0 is .Obj(eofs) {
+                                                let mfs = eofs.clone()
+                                                let etag = codec.json_obj_get_str(mfs.view_of(), "tag") ?? ""
+                                                if !etag.is_empty() {
+                                                    let uniq = make_unique_tag(etag, mut main_tags)
+                                                    if uniq != etag {
+                                                        cfg_rename.insert(etag, uniq.clone())
+                                                        codec.json_obj_set(mut mfs, "tag", codec.JsonVal.Str(uniq))
+                                                    }
+                                                }
+                                                added_here.push(codec.JsonVal.Obj(mfs))
+                                                changed = true
+                                            }
+                                        }
+                                        for j in 0u64..added_here.len() {
+                                            let ao = std.mem.replace(mut added_here[j], codec.JsonVal.Null)
+                                            match move ao {
+                                                .Obj(aofs) => {
+                                                    rewrite_xray_outbound_chain_refs(mut aofs, cfg_rename)
+                                                    added_here[j] = codec.JsonVal.Obj(aofs)
+                                                },
+                                                other => { added_here[j] = other },
+                                            }
+                                        }
+                                        obs.append_move(move added_here)
+                                    }
+                                    codec.json_obj_set(mut cfs, "outbounds", codec.JsonVal.Arr(obs))
+                                },
+                                other => codec.json_obj_set(mut cfs, "outbounds", move other),
+                            },
+                            .None => (),
+                        }
+                        arr[i] = codec.JsonVal.Obj(cfs)
+                    },
+                    other => {
+                        arr[i] = other
+                    },
+                }
+            }
+        }
+    }
+
+    // Step 2: append/insert full linked host configs into the Xray JSON array.
+    if spec.xray_hosts {
+        let used_remarks: std.SecureMap<str, bool> = netutil.secure_map_new<bool>()
+        for item in arr {
+            if item is .Obj(fs) {
+                if codec.json_obj_get_str(fs.view_of(), "remarks") is .Some(rem) {
+                    used_remarks.insert(rem, true)
+                }
+            }
+        }
+        let linked_hosts: Vec<codec.JsonVal> = []
+        for pair in linked_docs {
+            let suffix = if spec.append_traffic_left { pair.1.clone() } else { "" }
+            match pair.0 {
+                .Arr(litems) => {
+                    for li in litems {
+                        if li is .Obj(lfs) {
+                            let rem_opt = codec.json_obj_get_str(lfs.view_of(), "remarks")
+                            if rem_opt is .Some(rem) {
+                                if matches_any_anchor(rem, drop_anchors) {
+                                    continue
+                                }
+                                if matches_any_anchor(rem, replace_anchors) && used_remarks.get_view(rem) is .Some(_) {
+                                    continue
+                                }
+                            }
+                            let mfs = lfs.clone()
+                            if rem_opt is .Some(rem) {
+                                let base_rem = if !suffix.is_empty() && !matches_any_anchor(rem, replace_anchors) {
+                                    "$rem$suffix"
+                                } else {
+                                    rem
+                                }
+                                let uniq = make_unique_name(base_rem, mut used_remarks)
+                                codec.json_obj_set(mut mfs, "remarks", codec.JsonVal.Str(uniq))
+                            }
+                            linked_hosts.push(codec.JsonVal.Obj(mfs))
+                        }
+                    }
+                },
+                .Obj(lfs) => {
+                    let rem_opt = codec.json_obj_get_str(lfs.view_of(), "remarks")
+                    let skip = false
+                    if rem_opt is .Some(rem) {
+                        if matches_any_anchor(rem, drop_anchors) {
+                            skip = true
+                        } else if matches_any_anchor(rem, replace_anchors) && used_remarks.get_view(rem) is .Some(_) {
+                            skip = true
+                        }
+                    }
+                    if !skip {
+                        let mfs = lfs.clone()
+                        if rem_opt is .Some(rem) {
+                            let base_rem = if !suffix.is_empty() && !matches_any_anchor(rem, replace_anchors) {
+                                "$rem$suffix"
+                            } else {
+                                rem
+                            }
+                            let uniq = make_unique_name(base_rem, mut used_remarks)
+                            codec.json_obj_set(mut mfs, "remarks", codec.JsonVal.Str(uniq))
+                        }
+                        linked_hosts.push(codec.JsonVal.Obj(mfs))
+                    }
+                },
+                _ => (),
+            }
+        }
+        if linked_hosts.len() > 0u64 {
+            arr = insert_json_at_position(move arr, move linked_hosts, spec.position)
+            changed = true
+        }
+    }
+
     (codec.JsonVal.Arr(arr), changed)
 }
 
-pub fn merge_mihomo_linked(move primary: codec.JsonVal, linked_docs: [codec.JsonVal]) -> (codec.JsonVal, bool) needs { std.sys.Random } {
+priv fn reserve_mihomo_existing_names(
+    fields: [codec.JsonField],
+    mut used_names: std.SecureMap<str, bool>,
+) {
+    // Built-in Clash/Mihomo keywords must never be collided with
+    used_names.insert("DIRECT", true)
+    used_names.insert("REJECT", true)
+    used_names.insert("PASS", true)
+    used_names.insert("GLOBAL", true)
+    used_names.insert("COMPATIBLE", true)
+
+    // Reserve existing proxy-group names
+    if codec.json_obj_get(fields, "proxy-groups") is .Some(.Arr(garr)) {
+        for g in garr {
+            if g is .Obj(gfs) {
+                if codec.json_obj_get_str(gfs.view_of(), "name") is .Some(gn) {
+                    if !gn.is_empty() {
+                        used_names.insert(gn, true)
+                    }
+                }
+            }
+        }
+    }
+
+    // Reserve existing inline proxy-provider payload names
+    if codec.json_obj_get(fields, "proxy-providers") is .Some(.Obj(pfields)) {
+        for entry in pfields {
+            if entry.value is .Obj(pfs) {
+                let ptype = netutil.ascii_lower(codec.json_obj_get_str(pfs.view_of(), "type") ?? "")
+                if ptype == "inline" {
+                    if codec.json_obj_get(pfs.view_of(), "payload") is .Some(.Arr(pl)) {
+                        for p in pl {
+                            if p is .Obj(ppfs) {
+                                if codec.json_obj_get_str(ppfs.view_of(), "name") is .Some(pn) {
+                                    if !pn.is_empty() {
+                                        used_names.insert(pn, true)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn collect_mihomo_linked_raw_proxies(lfs: [codec.JsonField]) -> Vec<codec.JsonVal> {
+    let out: Vec<codec.JsonVal> = []
+    if codec.json_obj_get(lfs, "proxies") is .Some(.Arr(lparr)) {
+        for lp in lparr {
+            if lp is .Obj(_) {
+                out.push(lp.clone())
+            }
+        }
+    }
+    if out.len() > 0u64 {
+        return out
+    }
+    // Fallback: inline-only linked Mihomo configs store proxies inside inline proxy-providers.
+    if codec.json_obj_get(lfs, "proxy-providers") is .Some(.Obj(pfields)) {
+        for entry in pfields {
+            if entry.value is .Obj(pfs) {
+                let ptype = netutil.ascii_lower(codec.json_obj_get_str(pfs.view_of(), "type") ?? "")
+                if ptype == "inline" {
+                    if codec.json_obj_get(pfs.view_of(), "payload") is .Some(.Arr(pl)) {
+                        for lp in pl {
+                            if lp is .Obj(_) {
+                                out.push(lp.clone())
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn merge_mihomo_linked_with_spec(
+    move primary: codec.JsonVal,
+    linked_docs: [(codec.JsonVal, str)],
+    spec: injector.LinkedSubsSpec,
+    drop_anchors: [str],
+    replace_anchors: [str],
+) -> (codec.JsonVal, bool) needs { std.sys.Random } {
+    if !spec.mihomo_enabled {
+        return (primary, false)
+    }
     let fields = match move primary {
         .Obj(fs) => fs,
         other => return (other, false),
@@ -85,6 +716,7 @@ pub fn merge_mihomo_linked(move primary: codec.JsonVal, linked_docs: [codec.Json
     }
     let primary_names: std.SecureMap<str, bool> = netutil.secure_map_new<bool>()
     let used_names: std.SecureMap<str, bool> = netutil.secure_map_new<bool>()
+    let primary_proxy_count = proxies.len()
     for p in proxies {
         if p is .Obj(pfs) {
             if codec.json_obj_get_str(pfs.view_of(), "name") is .Some(nm) {
@@ -93,24 +725,59 @@ pub fn merge_mihomo_linked(move primary: codec.JsonVal, linked_docs: [codec.Json
             }
         }
     }
+    reserve_mihomo_existing_names(fields.view_of(), mut used_names)
 
+    let added_proxies: Vec<codec.JsonVal> = []
     let added_names: Vec<str> = []
-    for ldoc in linked_docs {
-        if ldoc is .Obj(lfs) {
-            if codec.json_obj_get(lfs.view_of(), "proxies") is .Some(lpv) {
-                if lpv is .Arr(lparr) {
-                    for lp in lparr {
-                        if lp is .Obj(lpfs) {
-                            let mfs = lpfs.clone()
-                            let base_name = codec.json_obj_get_str(mfs.view_of(), "name") ?? "linked"
-                            let uniq = make_unique_name(base_name, mut used_names)
-                            codec.json_obj_set(mut mfs, "name", codec.JsonVal.Str(uniq.clone()))
-                            proxies.push(codec.JsonVal.Obj(mfs))
-                            added_names.push(uniq)
-                        }
+    for pair in linked_docs {
+        let suffix = if spec.append_traffic_left { pair.1.clone() } else { "" }
+        if pair.0 is .Obj(lfs) {
+            let raw_proxies = collect_mihomo_linked_raw_proxies(lfs.view_of())
+            if raw_proxies.len() == 0u64 {
+                continue
+            }
+            let child_rename: std.SecureMap<str, str> = netutil.secure_map_new<str>()
+            let child_proxies: Vec<codec.JsonVal> = []
+            for lp in raw_proxies {
+                if lp is .Obj(lpfs) {
+                    let raw_name = codec.json_obj_get_str(lpfs.view_of(), "name") ?? "linked"
+                    if matches_any_anchor(raw_name, drop_anchors) {
+                        continue
                     }
+                    if matches_any_anchor(raw_name, replace_anchors) && used_names.get_view(raw_name) is .Some(_) {
+                        continue
+                    }
+                    let mfs = lpfs.clone()
+                    let base_name = if !suffix.is_empty() && !matches_any_anchor(raw_name, replace_anchors) {
+                        "$raw_name$suffix"
+                    } else {
+                        raw_name.clone()
+                    }
+                    let uniq = make_unique_name(base_name, mut used_names)
+                    if uniq != raw_name {
+                        child_rename.insert(raw_name, uniq.clone())
+                    }
+                    codec.json_obj_set(mut mfs, "name", codec.JsonVal.Str(uniq.clone()))
+                    child_proxies.push(codec.JsonVal.Obj(mfs))
+                    added_names.push(uniq)
                 }
             }
+            // Rewrite dialer-proxy references within this linked subscription when renamed.
+            for i in 0u64..child_proxies.len() {
+                let cp = std.mem.replace(mut child_proxies[i], codec.JsonVal.Null)
+                match move cp {
+                    .Obj(cpfs) => {
+                        if codec.json_obj_get_str(cpfs.view_of(), "dialer-proxy") is .Some(dp) {
+                            if child_rename.get_view(dp) is .Some(new_dp) {
+                                codec.json_obj_set(mut cpfs, "dialer-proxy", codec.JsonVal.Str(new_dp.to_owned()))
+                            }
+                        }
+                        child_proxies[i] = codec.JsonVal.Obj(cpfs)
+                    },
+                    other => { child_proxies[i] = other },
+                }
+            }
+            added_proxies.append_move(move child_proxies)
         }
     }
     if added_names.len() == 0u64 {
@@ -120,88 +787,170 @@ pub fn merge_mihomo_linked(move primary: codec.JsonVal, linked_docs: [codec.Json
         return (codec.JsonVal.Obj(fields), false)
     }
 
+    // Only clone added_proxies for inline providers if proxy-providers actually exists.
+    let has_providers = spec.mihomo_inline_providers && (codec.json_obj_get(fields.view_of(), "proxy-providers") is .Some(.Obj(_)))
+    let provider_proxies: Vec<codec.JsonVal> = []
+    if has_providers {
+        for ap in added_proxies {
+            provider_proxies.push(ap.clone())
+        }
+    }
+
+    proxies = insert_json_at_position(move proxies, move added_proxies, spec.position)
     codec.json_obj_set(mut fields, "proxies", codec.JsonVal.Arr(proxies))
 
-    let groups_taken = codec.json_obj_take(mut fields, "proxy-groups")
-    match move groups_taken {
-        .Some(gv) => match move gv {
-            .Arr(garr) => {
-                let inserted_anywhere = false
-                let first_select_idx: Option<u64> = .None
-                for i in 0u64..garr.len() {
-                    let g = std.mem.replace(mut garr[i], codec.JsonVal.Null)
-                    match move g {
-                        .Obj(gfs) => {
-                            let gtype = netutil.ascii_lower(codec.json_obj_get_str(gfs.view_of(), "type") ?? "")
-                            let is_selectable = gtype == "select" || gtype == "url-test" || gtype == "fallback" || gtype == "load-balance"
-                            if is_selectable {
-                                let gp_taken = codec.json_obj_take(mut gfs, "proxies")
-                                match move gp_taken {
-                                    .Some(gpv) => match move gpv {
-                                        .Arr(gparr) => {
-                                            if gtype == "select" && first_select_idx.is_none() {
-                                                first_select_idx = .Some(i)
-                                            }
-                                            let refs_primary = false
-                                            for item in gparr {
-                                                if item is .Str(s) {
-                                                    if primary_names.get_view(s) is .Some(_) {
-                                                        refs_primary = true
-                                                        break
-                                                    }
+    if has_providers && provider_proxies.len() > 0u64 {
+        let provs_taken = codec.json_obj_take(mut fields, "proxy-providers")
+        match move provs_taken {
+            .Some(pv) => match move pv {
+                .Obj(pfields) => {
+                    for i in 0u64..pfields.len() {
+                        let val = std.mem.replace(mut pfields[i].value, codec.JsonVal.Null)
+                        match move val {
+                            .Obj(pfs) => {
+                                let ptype = netutil.ascii_lower(codec.json_obj_get_str(pfs.view_of(), "type") ?? "")
+                                if ptype == "inline" {
+                                    let pl_taken = codec.json_obj_take(mut pfs, "payload")
+                                    let payload_arr: Vec<codec.JsonVal> = match move pl_taken {
+                                        .Some(plv) => match move plv {
+                                            .Arr(pa) => pa,
+                                            _ => [],
+                                        },
+                                        .None => [],
+                                    }
+                                    // Inject if payload is empty, primary had no root proxies, or payload references primary proxies.
+                                    let should_inject = payload_arr.len() == 0u64 || primary_proxy_count == 0u64
+                                    let pl_names: std.SecureMap<str, bool> = netutil.secure_map_new<bool>()
+                                    for ep in payload_arr {
+                                        if ep is .Obj(epfs) {
+                                            if codec.json_obj_get_str(epfs.view_of(), "name") is .Some(enm) {
+                                                pl_names.insert(enm.clone(), true)
+                                                if primary_names.get_view(enm) is .Some(_) {
+                                                    should_inject = true
                                                 }
                                             }
-                                            if refs_primary {
-                                                for an in added_names {
-                                                    gparr.push(codec.JsonVal.Str(an.clone()))
+                                        }
+                                    }
+                                    if should_inject {
+                                        let clones: Vec<codec.JsonVal> = []
+                                        for pp in provider_proxies {
+                                            if pp is .Obj(ppfs) {
+                                                let nm = codec.json_obj_get_str(ppfs.view_of(), "name") ?? ""
+                                                if !nm.is_empty() && pl_names.get_view(nm) is .Some(_) {
+                                                    continue
                                                 }
-                                                inserted_anywhere = true
                                             }
-                                            codec.json_obj_set(mut gfs, "proxies", codec.JsonVal.Arr(gparr))
-                                        },
-                                        other => codec.json_obj_set(mut gfs, "proxies", move other),
-                                    },
-                                    .None => (),
+                                            clones.push(pp.clone())
+                                        }
+                                        let merged_pl = insert_json_at_position(move payload_arr, move clones, spec.position)
+                                        codec.json_obj_set(mut pfs, "payload", codec.JsonVal.Arr(merged_pl))
+                                    } else {
+                                        codec.json_obj_set(mut pfs, "payload", codec.JsonVal.Arr(payload_arr))
+                                    }
                                 }
-                            }
-                            garr[i] = codec.JsonVal.Obj(gfs)
-                        },
-                        other => {
-                            garr[i] = other
-                        },
-                    }
-                }
-                if !inserted_anywhere {
-                    if first_select_idx is .Some(idx) {
-                        let g = std.mem.replace(mut garr[idx], codec.JsonVal.Null)
-                        match move g {
-                            .Obj(gfs) => {
-                                let gp_taken = codec.json_obj_take(mut gfs, "proxies")
-                                match move gp_taken {
-                                    .Some(gpv) => match move gpv {
-                                        .Arr(gparr) => {
-                                            for an in added_names {
-                                                gparr.push(codec.JsonVal.Str(an.clone()))
-                                            }
-                                            codec.json_obj_set(mut gfs, "proxies", codec.JsonVal.Arr(gparr))
-                                        },
-                                        other => codec.json_obj_set(mut gfs, "proxies", move other),
-                                    },
-                                    .None => (),
-                                }
-                                garr[idx] = codec.JsonVal.Obj(gfs)
+                                pfields[i].value = codec.JsonVal.Obj(pfs)
                             },
                             other => {
-                                garr[idx] = other
+                                pfields[i].value = other
                             },
                         }
                     }
-                }
-                codec.json_obj_set(mut fields, "proxy-groups", codec.JsonVal.Arr(garr))
+                    codec.json_obj_set(mut fields, "proxy-providers", codec.JsonVal.Obj(pfields))
+                },
+                other => codec.json_obj_set(mut fields, "proxy-providers", move other),
             },
-            other => codec.json_obj_set(mut fields, "proxy-groups", move other),
-        },
-        .None => (),
+            .None => (),
+        }
+    }
+
+    if spec.mihomo_proxy_groups {
+        let groups_taken = codec.json_obj_take(mut fields, "proxy-groups")
+        match move groups_taken {
+            .Some(gv) => match move gv {
+                .Arr(garr) => {
+                    let inserted_anywhere = false
+                    let first_select_idx: Option<u64> = .None
+                    for i in 0u64..garr.len() {
+                        let g = std.mem.replace(mut garr[i], codec.JsonVal.Null)
+                        match move g {
+                            .Obj(gfs) => {
+                                let gtype = netutil.ascii_lower(codec.json_obj_get_str(gfs.view_of(), "type") ?? "")
+                                let is_selectable = gtype == "select" || gtype == "url-test" || gtype == "fallback" || gtype == "load-balance"
+                                if is_selectable {
+                                    let gp_taken = codec.json_obj_take(mut gfs, "proxies")
+                                    match move gp_taken {
+                                        .Some(gpv) => match move gpv {
+                                            .Arr(gparr) => {
+                                                if gtype == "select" && first_select_idx.is_none() {
+                                                    first_select_idx = .Some(i)
+                                                }
+                                                let refs_primary = false
+                                                for item in gparr {
+                                                    if item is .Str(s) {
+                                                        if primary_names.get_view(s) is .Some(_) {
+                                                            refs_primary = true
+                                                            break
+                                                        }
+                                                    }
+                                                }
+                                                if refs_primary {
+                                                    let name_vals: Vec<codec.JsonVal> = []
+                                                    for an in added_names {
+                                                        name_vals.push(codec.JsonVal.Str(an.clone()))
+                                                    }
+                                                    let merged_gp = insert_json_at_position(move gparr, move name_vals, spec.position)
+                                                    codec.json_obj_set(mut gfs, "proxies", codec.JsonVal.Arr(merged_gp))
+                                                    inserted_anywhere = true
+                                                } else {
+                                                    codec.json_obj_set(mut gfs, "proxies", codec.JsonVal.Arr(gparr))
+                                                }
+                                            },
+                                            other => codec.json_obj_set(mut gfs, "proxies", move other),
+                                        },
+                                        .None => (),
+                                    }
+                                }
+                                garr[i] = codec.JsonVal.Obj(gfs)
+                            },
+                            other => {
+                                garr[i] = other
+                            },
+                        }
+                    }
+                    if !inserted_anywhere {
+                        if first_select_idx is .Some(idx) {
+                            let g = std.mem.replace(mut garr[idx], codec.JsonVal.Null)
+                            match move g {
+                                .Obj(gfs) => {
+                                    let gp_taken = codec.json_obj_take(mut gfs, "proxies")
+                                    match move gp_taken {
+                                        .Some(gpv) => match move gpv {
+                                            .Arr(gparr) => {
+                                                let name_vals: Vec<codec.JsonVal> = []
+                                                for an in added_names {
+                                                    name_vals.push(codec.JsonVal.Str(an.clone()))
+                                                }
+                                                let merged_gp = insert_json_at_position(move gparr, move name_vals, spec.position)
+                                                codec.json_obj_set(mut gfs, "proxies", codec.JsonVal.Arr(merged_gp))
+                                            },
+                                            other => codec.json_obj_set(mut gfs, "proxies", move other),
+                                        },
+                                        .None => (),
+                                    }
+                                    garr[idx] = codec.JsonVal.Obj(gfs)
+                                },
+                                other => {
+                                    garr[idx] = other
+                                },
+                            }
+                        }
+                    }
+                    codec.json_obj_set(mut fields, "proxy-groups", codec.JsonVal.Arr(garr))
+                },
+                other => codec.json_obj_set(mut fields, "proxy-groups", move other),
+            },
+            .None => (),
+        }
     }
 
     (codec.JsonVal.Obj(fields), true)
@@ -212,7 +961,16 @@ priv fn is_singbox_meta_outbound(t: str) -> bool {
     lt == "direct" || lt == "block" || lt == "dns" || lt == "selector" || lt == "urltest"
 }
 
-pub fn merge_singbox_linked(move primary: codec.JsonVal, linked_docs: [codec.JsonVal]) -> (codec.JsonVal, bool) needs { std.sys.Random } {
+pub fn merge_singbox_linked_with_spec(
+    move primary: codec.JsonVal,
+    linked_docs: [(codec.JsonVal, str)],
+    spec: injector.LinkedSubsSpec,
+    drop_anchors: [str],
+    replace_anchors: [str],
+) -> (codec.JsonVal, bool) needs { std.sys.Random } {
+    if !spec.singbox_enabled {
+        return (primary, false)
+    }
     let fields = match move primary {
         .Obj(fs) => fs,
         other => return (other, false),
@@ -249,24 +1007,57 @@ pub fn merge_singbox_linked(move primary: codec.JsonVal, linked_docs: [codec.Jso
 
     let added_tags: Vec<str> = []
     let added_objs: Vec<codec.JsonVal> = []
-    for ldoc in linked_docs {
-        if ldoc is .Obj(lfs) {
+    for pair in linked_docs {
+        let suffix = if spec.append_traffic_left { pair.1.clone() } else { "" }
+        if pair.0 is .Obj(lfs) {
             if codec.json_obj_get(lfs.view_of(), "outbounds") is .Some(lov) {
                 if lov is .Arr(loarr) {
+                    let child_rename: std.SecureMap<str, str> = netutil.secure_map_new<str>()
+                    let child_objs: Vec<codec.JsonVal> = []
                     for lo in loarr {
                         if lo is .Obj(lofs) {
                             let otype = codec.json_obj_get_str(lofs.view_of(), "type") ?? ""
                             if otype.is_empty() || is_singbox_meta_outbound(otype) {
                                 continue
                             }
+                            let raw_tag = codec.json_obj_get_str(lofs.view_of(), "tag") ?? "linked"
+                            if matches_any_anchor(raw_tag, drop_anchors) {
+                                continue
+                            }
+                            if matches_any_anchor(raw_tag, replace_anchors) && used_tags.get_view(raw_tag) is .Some(_) {
+                                continue
+                            }
                             let mfs = lofs.clone()
-                            let base_tag = codec.json_obj_get_str(mfs.view_of(), "tag") ?? "linked"
+                            let base_tag = if !suffix.is_empty() && !matches_any_anchor(raw_tag, replace_anchors) {
+                                "$raw_tag$suffix"
+                            } else {
+                                raw_tag.clone()
+                            }
                             let uniq = make_unique_name(base_tag, mut used_tags)
+                            if uniq != raw_tag {
+                                child_rename.insert(raw_tag, uniq.clone())
+                            }
                             codec.json_obj_set(mut mfs, "tag", codec.JsonVal.Str(uniq.clone()))
                             added_tags.push(uniq)
-                            added_objs.push(codec.JsonVal.Obj(mfs))
+                            child_objs.push(codec.JsonVal.Obj(mfs))
                         }
                     }
+                    // Rewrite detour references within this linked subscription when renamed.
+                    for i in 0u64..child_objs.len() {
+                        let co = std.mem.replace(mut child_objs[i], codec.JsonVal.Null)
+                        match move co {
+                            .Obj(cofs) => {
+                                if codec.json_obj_get_str(cofs.view_of(), "detour") is .Some(det) {
+                                    if child_rename.get_view(det) is .Some(new_det) {
+                                        codec.json_obj_set(mut cofs, "detour", codec.JsonVal.Str(new_det.to_owned()))
+                                    }
+                                }
+                                child_objs[i] = codec.JsonVal.Obj(cofs)
+                            },
+                            other => { child_objs[i] = other },
+                        }
+                    }
+                    added_objs.append_move(move child_objs)
                 }
             }
         }
@@ -298,11 +1089,15 @@ pub fn merge_singbox_linked(move primary: codec.JsonVal, linked_docs: [codec.Jso
                                     }
                                 }
                                 if refs_node {
+                                    let tag_vals: Vec<codec.JsonVal> = []
                                     for at in added_tags {
-                                        subarr.push(codec.JsonVal.Str(at.clone()))
+                                        tag_vals.push(codec.JsonVal.Str(at.clone()))
                                     }
+                                    let merged_sub = insert_json_at_position(move subarr, move tag_vals, spec.position)
+                                    codec.json_obj_set(mut ofs, "outbounds", codec.JsonVal.Arr(merged_sub))
+                                } else {
+                                    codec.json_obj_set(mut ofs, "outbounds", codec.JsonVal.Arr(subarr))
                                 }
-                                codec.json_obj_set(mut ofs, "outbounds", codec.JsonVal.Arr(subarr))
                             },
                             other => codec.json_obj_set(mut ofs, "outbounds", move other),
                         },
@@ -352,83 +1147,226 @@ priv fn decode_b64_uri_body(raw: [u8]) -> Option<str> {
     .None
 }
 
-pub fn merge_base64_uri_linked(primary_raw: [u8], linked_bodies: [Vec<u8>]) -> Option<Vec<u8>> {
+priv fn decode_uri_body_lines(raw: [u8]) -> Vec<str> {
+    let text_opt = decode_b64_uri_body(raw)
+    let source_text = match text_opt {
+        .Some(s) => s,
+        .None => {
+            let plain = std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => "" }
+            if looks_like_uri_list(plain) { plain } else { "" }
+        },
+    }
+    let lines: Vec<str> = []
+    if source_text.is_empty() {
+        return lines
+    }
+    for line in source_text.lines() {
+        let t = line.trim()
+        if !t.is_empty() {
+            lines.push(t)
+        }
+    }
+    lines
+}
+
+priv fn uri_decoded_fragment(line: str) -> str {
+    let bs = std.bytes.of_str(line)
+    let hash_idx = bs.len()
+    for i in 0u64..bs.len() {
+        if bs[i] == '#' {
+            hash_idx = i
+            break
+        }
+    }
+    if hash_idx >= bs.len() {
+        return ""
+    }
+    let raw_frag = std.text.from_utf8_slice(bs.view_of()[hash_idx + 1u64..bs.len()]) catch { std.Malformed { .. } => "" }
+    netutil.percent_decode(raw_frag)
+}
+
+priv fn append_suffix_to_uri_fragment(line: str, suffix: str, replace_anchors: [str]) -> str {
+    if suffix.is_empty() {
+        return line.clone()
+    }
+    if netutil.ascii_lower(line).starts_with("vmess://") {
+        return line.clone()
+    }
+    let bs = std.bytes.of_str(line)
+    let hash_idx = bs.len()
+    for i in 0u64..bs.len() {
+        if bs[i] == '#' {
+            hash_idx = i
+            break
+        }
+    }
+    if hash_idx >= bs.len() {
+        let esc = netutil.url_path_escape(suffix.trim())
+        return "$line#$esc"
+    }
+    if replace_anchors.len > 0u64 {
+        let decoded_frag = uri_decoded_fragment(line)
+        if matches_any_anchor(decoded_frag, replace_anchors) {
+            return line.clone()
+        }
+    }
+    // Preserve original percent-encoded fragment verbatim to avoid lossy UTF-8 round-trips.
+    let esc_suffix = netutil.url_path_escape(suffix)
+    "$line$esc_suffix"
+}
+
+pub fn merge_base64_uri_linked_with_spec(
+    primary_raw: [u8],
+    linked_inputs: [LinkedSubInput],
+    spec: injector.LinkedSubsSpec,
+    drop_anchors: [str],
+    replace_anchors: [str],
+) -> Option<Vec<u8>> {
+    if !spec.base64_enabled {
+        return .None
+    }
     let .Some(p_uris) = decode_b64_uri_body(primary_raw) else { return .None }
-    let out = std.bytes.Bytes.with_capacity(p_uris.len() + 1024u64)
-    out.push_str(p_uris.trim())
-    let added = false
-    for lb in linked_bodies {
-        if decode_b64_uri_body(lb.view_of()) is .Some(l_uris) {
-            let trimmed = l_uris.trim()
-            if !trimmed.is_empty() {
-                out.push_byte('\n')
-                out.push_str(trimmed)
-                added = true
+    let primary_lines: Vec<str> = []
+    for line in p_uris.lines() {
+        let t = line.trim()
+        if !t.is_empty() {
+            primary_lines.push(t)
+        }
+    }
+    let linked_lines: Vec<str> = []
+    for li in linked_inputs {
+        let suffix = if spec.append_traffic_left { li.traffic_left_suffix.clone() } else { "" }
+        let lines = decode_uri_body_lines(li.body.view_of())
+        for l in lines {
+            if drop_anchors.len > 0u64 {
+                let frag = uri_decoded_fragment(l)
+                if matches_any_anchor(frag, drop_anchors) {
+                    continue
+                }
+            }
+            if !suffix.is_empty() {
+                linked_lines.push(append_suffix_to_uri_fragment(l, suffix, replace_anchors))
+            } else {
+                linked_lines.push(l.clone())
             }
         }
     }
-    if !added {
+    if linked_lines.len() == 0u64 {
         return .None
+    }
+    let merged_lines = insert_str_at_position(move primary_lines, move linked_lines, spec.position)
+    let out = std.bytes.Bytes.with_capacity(p_uris.len() + 1024u64)
+    for i in 0u64..merged_lines.len() {
+        if i > 0u64 {
+            out.push_byte('\n')
+        }
+        out.push_str(merged_lines[i])
     }
     let encoded = std.enc.base64_str(out.view_of(), std.enc.Base64.Standard)
     .Some(std.bytes.of_str(encoded))
 }
 
-pub fn merge_linked_bodies(primary_body: [u8], linked_bodies: [Vec<u8>]) -> (Vec<u8>, bool) needs { std.sys.Random } {
-    if linked_bodies.len == 0u64 {
+pub fn merge_linked_doc_with_spec(
+    move primary_doc: ClassifiedDoc,
+    primary_body: [u8],
+    linked_inputs: [LinkedSubInput],
+    spec: injector.LinkedSubsSpec,
+    drop_anchors: [str],
+    replace_anchors: [str],
+) -> (Vec<u8>, bool) needs { std.sys.Random } {
+    if !spec.enabled || linked_inputs.len == 0u64 {
         return ([], false)
     }
-    let primary_doc = classify_body(primary_body)
     match primary_doc.kind {
         .Xray => {
-            let .Some(proot) = primary_doc.json else { return ([], false) }
-            let ldocs: Vec<codec.JsonVal> = []
-            for lb in linked_bodies {
-                let ld = codec.json_parse(lb.view_of()) catch { _ => continue }
-                ldocs.push(move ld)
+            if !spec.xray_hosts && !spec.xray_outbounds {
+                return ([], false)
+            }
+            let .Some(proot) = move primary_doc.json else { return ([], false) }
+            let ldocs: Vec<(codec.JsonVal, str)> = []
+            for li in linked_inputs {
+                let ld = codec.json_parse(li.body.view_of()) catch { _ => continue }
+                ldocs.push((move ld, li.traffic_left_suffix.clone()))
             }
             if ldocs.len() == 0u64 { return ([], false) }
-            let (merged, ch) = merge_xray_linked(move proot, ldocs.view_of())
-            if ch { return (codec.json_stringify(merged), true) }
+            let (merged, ch) = merge_xray_linked_with_spec(move proot, ldocs.view_of(), spec, drop_anchors, replace_anchors)
+            if ch {
+                let out = codec.json_stringify(merged)
+                if out.len() <= MAX_LINKED_MERGED_BYTES {
+                    return (out, true)
+                }
+            }
             ([], false)
         },
         .Mihomo => {
-            let .Some(proot) = primary_doc.json else { return ([], false) }
-            let ldocs: Vec<codec.JsonVal> = []
-            for lb in linked_bodies {
-                let lc = classify_body(lb.view_of())
+            if !spec.mihomo_enabled {
+                return ([], false)
+            }
+            let .Some(proot) = move primary_doc.json else { return ([], false) }
+            let ldocs: Vec<(codec.JsonVal, str)> = []
+            for li in linked_inputs {
+                let lc = classify_body(li.body.view_of())
                 if lc.kind is .Mihomo {
                     if lc.json is .Some(lj) {
-                        ldocs.push(move lj)
+                        ldocs.push((move lj, li.traffic_left_suffix.clone()))
                     }
                 }
             }
             if ldocs.len() == 0u64 { return ([], false) }
-            let (merged, ch) = merge_mihomo_linked(move proot, ldocs.view_of())
-            if ch { return (codec.jsonval_to_yaml(merged), true) }
+            let (merged, ch) = merge_mihomo_linked_with_spec(move proot, ldocs.view_of(), spec, drop_anchors, replace_anchors)
+            if ch {
+                let out = codec.jsonval_to_yaml(merged)
+                if out.len() <= MAX_LINKED_MERGED_BYTES {
+                    return (out, true)
+                }
+            }
             ([], false)
         },
         .SingBox => {
-            let .Some(proot) = primary_doc.json else { return ([], false) }
-            let ldocs: Vec<codec.JsonVal> = []
-            for lb in linked_bodies {
-                let lc = classify_body(lb.view_of())
+            if !spec.singbox_enabled {
+                return ([], false)
+            }
+            let .Some(proot) = move primary_doc.json else { return ([], false) }
+            let ldocs: Vec<(codec.JsonVal, str)> = []
+            for li in linked_inputs {
+                let lc = classify_body(li.body.view_of())
                 if lc.kind is .SingBox {
                     if lc.json is .Some(lj) {
-                        ldocs.push(move lj)
+                        ldocs.push((move lj, li.traffic_left_suffix.clone()))
                     }
                 }
             }
             if ldocs.len() == 0u64 { return ([], false) }
-            let (merged, ch) = merge_singbox_linked(move proot, ldocs.view_of())
-            if ch { return (codec.json_stringify(merged), true) }
+            let (merged, ch) = merge_singbox_linked_with_spec(move proot, ldocs.view_of(), spec, drop_anchors, replace_anchors)
+            if ch {
+                let out = codec.json_stringify(merged)
+                if out.len() <= MAX_LINKED_MERGED_BYTES {
+                    return (out, true)
+                }
+            }
             ([], false)
         },
         .Opaque => {
-            if merge_base64_uri_linked(primary_body, linked_bodies) is .Some(merged_b64) {
-                return (merged_b64, true)
+            if merge_base64_uri_linked_with_spec(primary_body, linked_inputs, spec, drop_anchors, replace_anchors) is .Some(merged_b64) {
+                if merged_b64.len() <= MAX_LINKED_MERGED_BYTES {
+                    return (merged_b64, true)
+                }
             }
             ([], false)
         },
     }
+}
+
+pub fn merge_linked_bodies_with_spec(
+    primary_body: [u8],
+    linked_inputs: [LinkedSubInput],
+    spec: injector.LinkedSubsSpec,
+    drop_anchors: [str],
+    replace_anchors: [str],
+) -> (Vec<u8>, bool) needs { std.sys.Random } {
+    if !spec.enabled || linked_inputs.len == 0u64 {
+        return ([], false)
+    }
+    let primary_doc = classify_body(primary_body)
+    merge_linked_doc_with_spec(move primary_doc, primary_body, linked_inputs, spec, drop_anchors, replace_anchors)
 }

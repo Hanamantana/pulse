@@ -75,7 +75,7 @@ pub fn classify_body(body: [u8]) -> ClassifiedDoc {
         }
         return ClassifiedDoc { kind: .Opaque, json: .None }
     }
-    if !bytes_has_subslice(body, "proxies:") && !bytes_has_subslice(body, "proxy-groups:") {
+    if !bytes_has_subslice(body, "proxies:") && !bytes_has_subslice(body, "proxy-groups:") && !bytes_has_subslice(body, "proxy-providers:") {
         return ClassifiedDoc { kind: .Opaque, json: .None }
     }
     let ydoc = yaml.parse_bytes(body) catch {
@@ -90,7 +90,10 @@ pub fn classify_body(body: [u8]) -> ClassifiedDoc {
             .Some(.Null) => true,
             _ => match codec.json_obj_get(fields.view_of(), "proxy-groups") {
                 .Some(.Arr(_)) => true,
-                _ => false,
+                _ => match codec.json_obj_get(fields.view_of(), "proxy-providers") {
+                    .Some(.Obj(_)) => true,
+                    _ => false,
+                },
             },
         }
         if is_mihomo {
@@ -158,8 +161,9 @@ pub fn deliver_subscription(
     let is_head = method is http.Method.Head
     let accept_gzip = client_accepts_gzip(accept_encoding)
     let req_hwid = find_header_ci(hwid_headers.view_of(), "x-hwid")
+    let (spec_sh, spec_gen) = istore.get_spec_with_generation(now_ns)
     let cache_key = if scache.enabled {
-        build_sub_cache_key(short_uuid, force_xray_json, user_agent, accept, hwid_headers.view_of())
+        build_sub_cache_key_gen(short_uuid, force_xray_json, user_agent, accept, hwid_headers.view_of(), spec_gen)
     } else {
         ""
     }
@@ -168,6 +172,7 @@ pub fn deliver_subscription(
             if scache.enabled {
                 scache.remove(cache_key, now_ns)
             }
+            std.sync.Shared.release(move spec_sh)
             return http.Response {
                 status: 403u16,
                 content_type: "text/plain; charset=utf-8",
@@ -179,7 +184,10 @@ pub fn deliver_subscription(
     let stale_entry: Option<CachedSubEntry> = .None
     if scache.enabled {
         match scache.try_serve(cache_key, is_head, accept_gzip, now_ns) {
-            .Hit(resp) => return resp,
+            .Hit(resp) => {
+                std.sync.Shared.release(move spec_sh)
+                return resp
+            },
             .StaleNeedsRevalidate(entry) => { stale_entry = .Some(move entry) },
             .Miss => (),
         }
@@ -192,7 +200,23 @@ pub fn deliver_subscription(
         "/api/sub/${short_uuid}"
     }
 
-    let merge_ctx: Option<(str, str, str, Vec<(str, str)>)> = if cfg.merge_linked_subs {
+    // Zero-clone check on the disabled/excluded path.
+    let linked_spec_opt: Option<injector.LinkedSubsSpec> = std.sync.Shared.with(spec_sh) { sp =>
+        if sp.linked_subs.configured {
+            if sp.linked_subs.enabled && !is_linked_merge_excluded(sp.linked_subs.exclude.view_of(), short_uuid, req_hwid) {
+                .Some(sp.linked_subs.clone())
+            } else {
+                .None
+            }
+        } else if cfg.merge_linked_subs {
+            .Some(resolve_linked_subs_spec(sp, true))
+        } else {
+            .None
+        }
+    }
+    let linked_active = linked_spec_opt.is_some()
+
+    let merge_ctx: Option<(str, str, str, Vec<(str, str)>)> = if linked_active {
         .Some((user_agent.clone(), accept.clone(), client_ip.clone(), hwid_headers.clone()))
     } else {
         .None
@@ -208,6 +232,7 @@ pub fn deliver_subscription(
         strip_happ: !is_happ,
     }, now_ns) catch {
         e => {
+            std.sync.Shared.release(move spec_sh)
             scache.trip_breaker(now_ns)
             if stale_entry is .Some(entry) {
                 return build_cached_response(move entry, is_head, accept_gzip, "STALE")
@@ -225,6 +250,7 @@ pub fn deliver_subscription(
     if upstream.status >= 500u16 {
         scache.trip_breaker(now_ns)
         if stale_entry is .Some(entry) {
+            std.sync.Shared.release(move spec_sh)
             return build_cached_response(move entry, is_head, accept_gzip, "STALE")
         }
     } else if upstream.status >= 400u16 {
@@ -237,58 +263,107 @@ pub fn deliver_subscription(
     let final_body = upstream.body
 
     if upstream.status == 200u16 && !is_head {
-        let spec_sh = istore.get_spec_shared(now_ns)
-        let (has_hosts, has_append, has_uri_mounts, access) = std.sync.Shared.with(spec_sh) { sp =>
-            let need_access = cfg.merge_linked_subs || sp.needed_squads.len() > 0u64 || sp.needs_trust
+        let (has_hosts, has_append, has_uri_mounts, access, drop_anchors, replace_anchors) = std.sync.Shared.with(spec_sh) { sp =>
+            let need_access = linked_active || sp.needed_squads.len() > 0u64 || sp.needs_trust
             let acc = if !cfg.remnawave_token.is_empty() && need_access {
                 pcache.check_user_access(short_uuid, sp.needed_squads.view_of(), sp.needs_trust, now_ns)
             } else {
                 panel.UserAccessInfo { matched_squads: [], trust_code: "", trust_level: 0i64, linked_ids: .None }
+            }
+            let d_anchors: Vec<str> = []
+            let r_anchors: Vec<str> = []
+            if linked_active && sp.hosts.len() > 0u64 {
+                for h in sp.hosts {
+                    if !injector.user_has_squad(acc.matched_squads.view_of(), h.squad_uuid) {
+                        continue
+                    }
+                    let act = h.resolve_action(acc.trust_code, acc.trust_level)
+                    match act {
+                        .Drop => {
+                            if !h.name.is_empty() { d_anchors.push(h.name.clone()) }
+                            for al in h.aliases {
+                                if !al.is_empty() { d_anchors.push(al.clone()) }
+                            }
+                        },
+                        .UseSource(_) => {
+                            if h.mode is .ReplaceHost {
+                                if !h.name.is_empty() { r_anchors.push(h.name.clone()) }
+                                for al in h.aliases {
+                                    if !al.is_empty() { r_anchors.push(al.clone()) }
+                                }
+                            }
+                        },
+                        .Keep => (),
+                    }
+                }
             }
             (
                 sp.hosts.len() > 0u64,
                 sp.has_append_mounts,
                 sp.has_uri_mounts,
                 acc,
+                d_anchors,
+                r_anchors,
             )
         }
 
         if merge_ctx is .Some(mc) {
-            if access.linked_ids is .Some(linked_ids) {
-                let child_bodies: Vec<Vec<u8>> = []
-                for cid in linked_ids {
-                    if pcache.get_user_by_id(cfg, cid, now_ns) is .Some(cref) {
-                        if netutil.ascii_eq_ignore_case(cref.status, "ACTIVE") && !cref.short_uuid.is_empty() && cref.short_uuid != short_uuid {
-                            let cpath = if force_xray_json {
-                                "/api/sub/${netutil.url_path_escape(cref.short_uuid)}/v2ray-json"
-                            } else {
-                                "/api/sub/${netutil.url_path_escape(cref.short_uuid)}"
-                            }
-                            let cresp_opt: Option<panel.ForwardSubResp> = try {
-                                .Some(pcache.forward_subscription(cfg, panel.ForwardSubReq {
-                                    path: cpath,
-                                    method: http.Method.Get,
-                                    user_agent: mc.0.clone(),
-                                    accept: mc.1.clone(),
-                                    client_ip: mc.2.clone(),
-                                    hwid_headers: mc.3.clone(),
-                                    strip_happ: !is_happ,
-                                }, now_ns)?)
-                            } catch {
-                                _ => .None
-                            }
-                            if cresp_opt is .Some(cr) {
-                                if cr.status == 200u16 && cr.body.len() > 0u64 {
-                                    child_bodies.push(move cr.body)
+            if linked_spec_opt is .Some(linked_spec) {
+                if access.linked_ids is .Some(linked_ids) {
+                    // Classify primary once before fetching child subs; skip all fetches if format is disabled.
+                    let primary_doc = classify_body(final_body.view_of())
+                    if is_format_enabled_for_linked(primary_doc.kind, linked_spec) {
+                        let child_inputs: Vec<LinkedSubInput> = []
+                        for cid in linked_ids {
+                            if pcache.get_user_by_id(cfg, cid, now_ns) is .Some(cref) {
+                                if netutil.ascii_eq_ignore_case(cref.status, "ACTIVE") && !cref.short_uuid.is_empty() && cref.short_uuid != short_uuid {
+                                    let cpath = if force_xray_json {
+                                        "/api/sub/${netutil.url_path_escape(cref.short_uuid)}/v2ray-json"
+                                    } else {
+                                        "/api/sub/${netutil.url_path_escape(cref.short_uuid)}"
+                                    }
+                                    let cresp_opt: Option<panel.ForwardSubResp> = try {
+                                        .Some(pcache.forward_subscription(cfg, panel.ForwardSubReq {
+                                            path: cpath,
+                                            method: http.Method.Get,
+                                            user_agent: mc.0.clone(),
+                                            accept: mc.1.clone(),
+                                            client_ip: mc.2.clone(),
+                                            hwid_headers: mc.3.clone(),
+                                            strip_happ: !is_happ,
+                                        }, now_ns)?)
+                                    } catch {
+                                        _ => .None
+                                    }
+                                    if cresp_opt is .Some(cr) {
+                                        if cr.status == 200u16 && cr.body.len() > 0u64 {
+                                            let tl_suffix = if linked_spec.append_traffic_left {
+                                                extract_traffic_left_suffix(cr.extra_headers)
+                                            } else {
+                                                ""
+                                            }
+                                            child_inputs.push(LinkedSubInput {
+                                                body: move cr.body,
+                                                traffic_left_suffix: tl_suffix,
+                                            })
+                                        }
+                                    }
                                 }
                             }
                         }
-                    }
-                }
-                if child_bodies.len() > 0u64 {
-                    let (merged, ch) = merge_linked_bodies(final_body.view_of(), child_bodies.view_of())
-                    if ch {
-                        final_body = merged
+                        if child_inputs.len() > 0u64 {
+                            let (merged, ch) = merge_linked_doc_with_spec(
+                                move primary_doc,
+                                final_body.view_of(),
+                                child_inputs.view_of(),
+                                linked_spec,
+                                drop_anchors.view_of(),
+                                replace_anchors.view_of(),
+                            )
+                            if ch {
+                                final_body = merged
+                            }
+                        }
                     }
                 }
             }
@@ -459,8 +534,8 @@ pub fn deliver_subscription(
                 }
             }
         }
-        std.sync.Shared.release(move spec_sh)
     }
+    std.sync.Shared.release(move spec_sh)
 
     if scache.enabled && upstream.status == 200u16 && !is_head {
         scache.put(cache_key, upstream.content_type.clone(), upstream.extra_headers.clone(), final_body.view_of(), now_ns)

@@ -459,6 +459,126 @@ pub fn apply_mihomo_mount(
                 }
                 codec.json_obj_set(mut fields, "proxy-groups", codec.JsonVal.Arr(kept_g))
             }
+            let emptied_providers: Vec<str> = []
+            let provs_taken = codec.json_obj_take(mut fields, "proxy-providers")
+            match move provs_taken {
+                .Some(pv) => match move pv {
+                    .Obj(pfields) => {
+                        let kept_provs: Vec<codec.JsonField> = []
+                        for entry in move pfields {
+                            let pname = entry.key
+                            match move entry.value {
+                                .Obj(pfs) => {
+                                    let ptype = netutil.ascii_lower(codec.json_obj_get_str(pfs.view_of(), "type") ?? "")
+                                    let remove_provider = false
+                                    if ptype == "inline" {
+                                        let pl_taken = codec.json_obj_take(mut pfs, "payload")
+                                        match move pl_taken {
+                                            .Some(plv) => match move plv {
+                                                .Arr(plist) => {
+                                                    let orig_len = plist.len()
+                                                    let kept_pl: Vec<codec.JsonVal> = []
+                                                    for p in move plist {
+                                                        let drop_it = match p {
+                                                            .Obj(pf) => mount.matches_host_name(codec.json_obj_get_str(pf.view_of(), "name") ?? ""),
+                                                            _ => false,
+                                                        }
+                                                        if drop_it {
+                                                            changed = true
+                                                        } else {
+                                                            kept_pl.push(move p)
+                                                        }
+                                                    }
+                                                    if orig_len > 0u64 && kept_pl.len() == 0u64 {
+                                                        remove_provider = true
+                                                        emptied_providers.push(pname.clone())
+                                                    } else {
+                                                        codec.json_obj_set(mut pfs, "payload", codec.JsonVal.Arr(kept_pl))
+                                                    }
+                                                },
+                                                other => codec.json_obj_set(mut pfs, "payload", move other),
+                                            },
+                                            .None => (),
+                                        }
+                                    }
+                                    if !remove_provider {
+                                        kept_provs.push(codec.JsonField { key: pname, value: codec.JsonVal.Obj(pfs) })
+                                    }
+                                },
+                                other => {
+                                    kept_provs.push(codec.JsonField { key: pname, value: other })
+                                },
+                            }
+                        }
+                        if kept_provs.len() > 0u64 {
+                            codec.json_obj_set(mut fields, "proxy-providers", codec.JsonVal.Obj(kept_provs))
+                        }
+                    },
+                    other => codec.json_obj_set(mut fields, "proxy-providers", move other),
+                },
+                .None => (),
+            }
+            if emptied_providers.len() > 0u64 {
+                let groups_taken = codec.json_obj_take(mut fields, "proxy-groups")
+                match move groups_taken {
+                    .Some(gv) => match move gv {
+                        .Arr(garr) => {
+                            for i in 0u64..garr.len() {
+                                let g = std.mem.replace(mut garr[i], codec.JsonVal.Null)
+                                match move g {
+                                    .Obj(gfs) => {
+                                        let use_taken = codec.json_obj_take(mut gfs, "use")
+                                        let remaining_use = 0u64
+                                        match move use_taken {
+                                            .Some(uv) => match move uv {
+                                                .Arr(uarr) => {
+                                                    let kept_u: Vec<codec.JsonVal> = []
+                                                    for u in move uarr {
+                                                        let rm = match u {
+                                                            .Str(s) => {
+                                                                let hit = false
+                                                                for ep in emptied_providers {
+                                                                    if ep == s { hit = true; break }
+                                                                }
+                                                                hit
+                                                            },
+                                                            _ => false,
+                                                        }
+                                                        if !rm {
+                                                            kept_u.push(move u)
+                                                        }
+                                                    }
+                                                    remaining_use = kept_u.len()
+                                                    if remaining_use > 0u64 {
+                                                        codec.json_obj_set(mut gfs, "use", codec.JsonVal.Arr(kept_u))
+                                                    }
+                                                },
+                                                other => {
+                                                    remaining_use = 1u64
+                                                    codec.json_obj_set(mut gfs, "use", move other)
+                                                },
+                                            },
+                                            .None => (),
+                                        }
+                                        let has_proxies = match codec.json_obj_get(gfs.view_of(), "proxies") {
+                                            .Some(.Arr(pa)) => pa.len() > 0u64,
+                                            _ => false,
+                                        }
+                                        if remaining_use == 0u64 && !has_proxies {
+                                            codec.json_obj_set(mut gfs, "proxies", codec.JsonVal.Arr([codec.JsonVal.Str("REJECT")]))
+                                        }
+                                        garr[i] = codec.JsonVal.Obj(gfs)
+                                    },
+                                    other => { garr[i] = other },
+                                }
+                            }
+                            codec.json_obj_set(mut fields, "proxy-groups", codec.JsonVal.Arr(garr))
+                        },
+                        other => codec.json_obj_set(mut fields, "proxy-groups", move other),
+                    },
+                    .None => (),
+                }
+            }
             return (codec.JsonVal.Obj(fields), changed)
         },
         .UseSource(_) => (),
@@ -524,8 +644,68 @@ pub fn apply_mihomo_mount(
                 return (codec.JsonVal.Obj(fields), true)
             }
 
+            // Also replace matching anchor proxies inside inline proxy-providers' payload.
+            let prov_clones: Vec<codec.JsonVal> = []
+            if codec.json_obj_get(fields.view_of(), "proxy-providers") is .Some(.Obj(_)) {
+                for mp in payload.mihomo_proxies {
+                    prov_clones.push(mp.clone())
+                }
+            }
             kept_proxies.append_move(move payload.mihomo_proxies)
             codec.json_obj_set(mut fields, "proxies", codec.JsonVal.Arr(kept_proxies))
+
+            if prov_clones.len() > 0u64 {
+                let provs_taken = codec.json_obj_take(mut fields, "proxy-providers")
+                match move provs_taken {
+                    .Some(pv) => match move pv {
+                        .Obj(pfields) => {
+                            for i in 0u64..pfields.len() {
+                                let val = std.mem.replace(mut pfields[i].value, codec.JsonVal.Null)
+                                match move val {
+                                    .Obj(pfs) => {
+                                        let ptype = netutil.ascii_lower(codec.json_obj_get_str(pfs.view_of(), "type") ?? "")
+                                        if ptype == "inline" {
+                                            let pl_taken = codec.json_obj_take(mut pfs, "payload")
+                                            match move pl_taken {
+                                                .Some(plv) => match move plv {
+                                                    .Arr(plist) => {
+                                                        let matched_here = false
+                                                        let kept_pl: Vec<codec.JsonVal> = []
+                                                        for p in move plist {
+                                                            let is_a = match p {
+                                                                .Obj(pf) => mount.matches_host_name(codec.json_obj_get_str(pf.view_of(), "name") ?? ""),
+                                                                _ => false,
+                                                            }
+                                                            if is_a {
+                                                                matched_here = true
+                                                            } else {
+                                                                kept_pl.push(move p)
+                                                            }
+                                                        }
+                                                        if matched_here {
+                                                            for pc in prov_clones {
+                                                                kept_pl.push(pc.clone())
+                                                            }
+                                                        }
+                                                        codec.json_obj_set(mut pfs, "payload", codec.JsonVal.Arr(kept_pl))
+                                                    },
+                                                    other => codec.json_obj_set(mut pfs, "payload", move other),
+                                                },
+                                                .None => (),
+                                            }
+                                        }
+                                        pfields[i].value = codec.JsonVal.Obj(pfs)
+                                    },
+                                    other => { pfields[i].value = other },
+                                }
+                            }
+                            codec.json_obj_set(mut fields, "proxy-providers", codec.JsonVal.Obj(pfields))
+                        },
+                        other => codec.json_obj_set(mut fields, "proxy-providers", move other),
+                    },
+                    .None => (),
+                }
+            }
 
             let groups: Vec<codec.JsonVal> = match codec.json_obj_take(mut fields, "proxy-groups") {
                 .Some(.Arr(arr)) => arr,
