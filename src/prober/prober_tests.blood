@@ -141,11 +141,9 @@ test "filter_reorder_payload_alignment" {
 }
 
 test "render_prometheus_metrics_escaping" {
-    let res: Vec<injector.ProbeSourceResult> = [
-        injector.ProbeSourceResult {
+    let res: Vec<injector.ProbeSourceMetrics> = [
+        injector.ProbeSourceMetrics {
             source_name: "wl_main",
-            cache_key: "k",
-            payload: injector.SourcePayload.empty(),
             nodes_total: 2u64,
             nodes_up: 1u64,
             min_ms: 85u64,

@@ -200,6 +200,11 @@ priv fn set_last_probe_ns(mut scheds: Vec<SourceSchedule>, name: str, now_ns: u6
     scheds.push(SourceSchedule { name: name.clone(), last_probe_ns: now_ns })
 }
 
+priv fn mix_fp_str(h: u64, s: str) -> u64 {
+    let bs = std.bytes.of_str(s)
+    std.hash.fnv1a_from(h, bs.view_of())
+}
+
 /// Background built-in Xray prober loop.
 /// When no source uses `checker: builtin`, Xray is never spawned and the loop idles cheaply.
 /// Hot-reloads topology automatically when `injectors.yaml` or upstream feeds change.
@@ -213,6 +218,11 @@ pub fn run_prober_loop(
     let fail_backoff_until_ns: u64 = 0u64
     let last_failed_topo_hash: u64 = 0u64
     let xray_major_detected: u64 = 0u64
+    let has_cached_targets: bool = false
+    let cached_raw_fp: u64 = 0u64
+    let cached_targets: Vec<ProbeTarget> = []
+    let cached_payloads: Vec<Option<injector.SourcePayload>> = []
+    let cached_topo_hash: u64 = 0u64
     let empty_roots: Option<tls.TrustStore> = .None
     let tls_roots_sh = std.sync.Shared.new(move empty_roots)
     let tls_roots_loaded = false
@@ -226,14 +236,17 @@ pub fn run_prober_loop(
         let now_ns = std.sys.Clock.now()
         let sp_sh = istore.get_spec_shared(now_ns)
         let has_builtin = std.sync.Shared.with(sp_sh) { s => s.has_builtin_checker }
-        let sources = std.sync.Shared.with(sp_sh) { s => s.sources.clone() }
-        std.sync.Shared.release(move sp_sh)
-
         if !has_builtin {
+            std.sync.Shared.release(move sp_sh)
             if proc.port > 0u16 {
                 proc.stop()
                 log_prober_info("prober_xray_stop", "no builtin checker sources active")
             }
+            has_cached_targets = false
+            cached_raw_fp = 0u64
+            cached_targets = []
+            cached_payloads = []
+            cached_topo_hash = 0u64
             let empty_names: Vec<str> = []
             istore.prune_probe_results(empty_names.view_of())
             let _ = std.sync.Shared.with(stop_sh) { sf =>
@@ -242,28 +255,71 @@ pub fn run_prober_loop(
             continue
         }
 
-        let active_names: Vec<str> = []
-        let raw_payloads: Vec<Option<injector.SourcePayload>> = []
-        for src in sources {
-            if src.checker_mode is injector.CheckerMode.Builtin {
-                active_names.push(src.name.clone())
-                let raw_opt = istore.get_raw_source(src, now_ns)
-                match raw_opt {
-                    .Some(cs) => raw_payloads.push(.Some(cs.payload)),
-                    .None => raw_payloads.push(.None),
+        let builtin_sources: Vec<injector.SourceSpec> = std.sync.Shared.with(sp_sh) { s =>
+            let out: Vec<injector.SourceSpec> = []
+            for src in s.sources {
+                if src.checker_mode is injector.CheckerMode.Builtin {
+                    out.push(src.clone())
                 }
-            } else {
-                raw_payloads.push(.None)
             }
+            out
         }
-        istore.prune_probe_results(active_names.view_of())
+        std.sync.Shared.release(move sp_sh)
 
         if xray_major_detected == 0u64 {
             xray_major_detected = detect_xray_major_version(xray_bin)
         }
         let flatten_v26 = xray_major_detected >= 26u64
-        let all_targets = build_probe_targets(sources.view_of(), raw_payloads.view_of(), flatten_v26)
-        let topo_hash = compute_topology_hash(all_targets.view_of())
+
+        let active_names: Vec<str> = []
+        let raw_input_fp: u64 = 14695981039346656037u64
+        raw_input_fp = mix_fp_str(raw_input_fp, if flatten_v26 { "v26:1|" } else { "v26:0|" })
+        for src in builtin_sources {
+            active_names.push(src.name.clone())
+            raw_input_fp = mix_fp_str(raw_input_fp, src.name)
+            raw_input_fp = mix_fp_str(raw_input_fp, "|")
+            raw_input_fp = mix_fp_str(raw_input_fp, src.cache_key)
+            raw_input_fp = mix_fp_str(raw_input_fp, "|")
+            match istore.fingerprint_raw_source(src, now_ns) {
+                .Some(fp) => {
+                    raw_input_fp = mix_fp_str(raw_input_fp, "1:${fp}\n")
+                },
+                .None => {
+                    raw_input_fp = mix_fp_str(raw_input_fp, "0:0\n")
+                },
+            }
+        }
+        istore.prune_probe_results(active_names.view_of())
+
+        if !has_cached_targets || raw_input_fp != cached_raw_fp {
+            let new_payloads: Vec<Option<injector.SourcePayload>> = []
+            let actual_fp: u64 = 14695981039346656037u64
+            actual_fp = mix_fp_str(actual_fp, if flatten_v26 { "v26:1|" } else { "v26:0|" })
+            for src in builtin_sources {
+                actual_fp = mix_fp_str(actual_fp, src.name)
+                actual_fp = mix_fp_str(actual_fp, "|")
+                actual_fp = mix_fp_str(actual_fp, src.cache_key)
+                actual_fp = mix_fp_str(actual_fp, "|")
+                let raw_opt = istore.get_raw_source(src, now_ns)
+                match raw_opt {
+                    .Some(cs) => {
+                        let fp = injector.fingerprint_source_payload(cs.payload)
+                        actual_fp = mix_fp_str(actual_fp, "1:${fp}\n")
+                        new_payloads.push(.Some(cs.payload))
+                    },
+                    .None => {
+                        actual_fp = mix_fp_str(actual_fp, "0:0\n")
+                        new_payloads.push(.None)
+                    },
+                }
+            }
+            cached_targets = build_probe_targets(builtin_sources.view_of(), new_payloads.view_of(), flatten_v26)
+            cached_topo_hash = compute_topology_hash(cached_targets.view_of())
+            cached_payloads = new_payloads
+            cached_raw_fp = actual_fp
+            has_cached_targets = true
+        }
+        let topo_hash = cached_topo_hash
 
         if topo_hash == 0u64 {
             if proc.port > 0u16 {
@@ -287,7 +343,7 @@ pub fn run_prober_loop(
             }
             let start_res: Result<u16, ProberError> = std.sync.Shared.with(stop_sh) { sf =>
                 try {
-                    std.Result.Ok(proc.start(xray_bin, all_targets.view_of(), topo_hash, sf)?)
+                    std.Result.Ok(proc.start(xray_bin, cached_targets.view_of(), topo_hash, sf)?)
                 } catch {
                     e => std.Result.Err(e)
                 }
@@ -298,7 +354,7 @@ pub fn run_prober_loop(
                     last_failed_topo_hash = 0u64
                     log_prober_info(
                         "prober_xray_start",
-                        "port=${port} targets=${all_targets.len()} bin=${xray_bin}",
+                        "port=${port} targets=${cached_targets.len()} bin=${xray_bin}",
                     )
                     scheds = []
                 },
@@ -315,18 +371,12 @@ pub fn run_prober_loop(
         }
 
         let min_wait_ns: u64 = 5_000_000_000u64
-        for si in 0u64..sources.len() {
+        for si in 0u64..builtin_sources.len() {
             let stopped_mid = std.sync.Shared.with(stop_sh) { sf => sf.is_set() }
             if stopped_mid {
                 break
             }
-            let src = sources[si]
-            if !(src.checker_mode is injector.CheckerMode.Builtin) {
-                continue
-            }
-            let .Some(raw_payload) = raw_payloads[si] else {
-                continue
-            }
+            let src = builtin_sources[si]
             let iv_ns = src.builtin_check.interval_secs * 1_000_000_000u64
             let last_ns = get_last_probe_ns(scheds.view_of(), src.name)
             let cur_ns = std.sys.Clock.now()
@@ -338,8 +388,17 @@ pub fn run_prober_loop(
                 continue
             }
 
+            let raw_payload_opt: Option<injector.SourcePayload> = if si < cached_payloads.len() {
+                cached_payloads[si].clone()
+            } else {
+                .None
+            }
+            let .Some(raw_payload) = raw_payload_opt else {
+                continue
+            }
+
             let src_targets: Vec<ProbeTarget> = []
-            for t in all_targets {
+            for t in cached_targets {
                 if t.source_name == src.name {
                     src_targets.push(t.clone())
                 }
@@ -424,7 +483,7 @@ pub fn run_prober_loop(
             let result = injector.ProbeSourceResult {
                 source_name: src.name.clone(),
                 cache_key: src.cache_key.clone(),
-                payload: filtered_payload,
+                payload: std.sync.Shared.new(filtered_payload),
                 nodes_total: nodes_total,
                 nodes_up: nodes_up,
                 min_ms: min_ms,
