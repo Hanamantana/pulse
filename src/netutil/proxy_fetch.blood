@@ -254,31 +254,48 @@ priv fn http_connect_handshake(fd: std.os.Fd, proxy: ProxyEndpoint, target_host:
         req.push_str("\r\n")
     }
     req.push_str("Connection: keep-alive\r\n\r\n")
-    std.sys.Net.send(fd, req.view_of()) catch { _ => fail ProxyFetchError { message: "http CONNECT send failed" } }
+    send_all_nb(fd, req, deadline_ns)?
 
     let rx = std.bytes.Bytes.with_capacity(512u64)
-    let found = false
+    let hdr_end_opt: Option<u64> = .None
     while rx.len() < 16_384u64 {
         if std.sys.Clock.now() >= deadline_ns {
             fail ProxyFetchError { message: "http CONNECT timed out" }
         }
-        let n = std.sys.Net.recv_upto(fd, mut rx, 1u64) catch {
-            _ => fail ProxyFetchError { message: "http CONNECT read error" }
+        let rem = 16_384u64 - rx.len()
+        let want = if rem < 1024u64 { rem } else { 1024u64 }
+        let prev_len = rx.len()
+        let n_res: Result<u64, std.sys.IoError> = try {
+            std.Result.Ok(std.sys.Net.recv_upto(fd, mut rx, want)?)
+        } catch {
+            e => std.Result.Err(e)
         }
-        if n == 0u64 {
-            fail ProxyFetchError { message: "http CONNECT EOF" }
-        }
-        let l = rx.len()
-        let rv = rx.view_of()
-        if l >= 4u64 && rv[l - 4u64] == '\r' && rv[l - 3u64] == '\n' && rv[l - 2u64] == '\r' && rv[l - 1u64] == '\n' {
-            found = true
-            break
+        match n_res {
+            std.Result.Ok(n) => {
+                if n == 0u64 {
+                    fail ProxyFetchError { message: "http CONNECT EOF" }
+                }
+                let scan_from = if prev_len >= 3u64 { prev_len - 3u64 } else { 0u64 }
+                if bytes_find_crlfcrlf_from(rx.view_of(), scan_from) is .Some(pos) {
+                    hdr_end_opt = .Some(pos)
+                    break
+                }
+            },
+            std.Result.Err(e) => {
+                if e.kind is std.sys.IoKind.WouldBlock {
+                    std.sys.Clock.sleep(std.time.millis(2i64))
+                } else {
+                    fail ProxyFetchError { message: "http CONNECT read error" }
+                }
+            },
         }
     }
-    if !found {
+    let .Some(hdr_end) = hdr_end_opt else {
         fail ProxyFetchError { message: "http CONNECT header too large" }
     }
-    let text = rx.to_str() catch { std.Malformed { .. } => fail ProxyFetchError { message: "bad CONNECT response" } }
+    let text = std.text.from_utf8_slice(rx.view_of()[0u64..hdr_end]) catch {
+        std.Malformed { .. } => fail ProxyFetchError { message: "bad CONNECT response" }
+    }
     if !text.starts_with("HTTP/1.1 200") && !text.starts_with("HTTP/1.0 200") {
         fail ProxyFetchError { message: "http CONNECT rejected by proxy" }
     }
@@ -330,6 +347,7 @@ priv fn run_tls_http_get(
     timeout_ms: u64,
     max_bytes: u64,
     deadline_ns: u64,
+    cached_roots: Option<tls.TrustStore>,
 ) -> (u16, Vec<u8>) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { ProxyFetchError } {
     let sni = tls.ServerName.parse(parsed_url.host) catch {
         _ => {
@@ -337,11 +355,14 @@ priv fn run_tls_http_get(
             fail ProxyFetchError { message: "invalid TLS server name ${parsed_url.host}" }
         }
     }
-    let roots = tls.TrustStore.system() catch {
-        _ => {
-            std.sys.Net.close_quiet(move fd)
-            fail ProxyFetchError { message: "failed to load system TLS roots" }
-        }
+    let roots = match cached_roots {
+        .Some(r) => r.clone(),
+        .None => tls.TrustStore.system() catch {
+            _ => {
+                std.sys.Net.close_quiet(move fd)
+                fail ProxyFetchError { message: "failed to load system TLS roots" }
+            }
+        },
     }
     let rand_bytes = std.sys.Random.bytes(32u64) catch {
         _ => {
@@ -421,6 +442,16 @@ pub fn proxy_http_get(
     timeout_ms: u64,
     max_bytes: u64,
 ) -> (u16, Vec<u8>) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { ProxyFetchError } {
+    proxy_http_get_with_roots(proxy_url, target_url, timeout_ms, max_bytes, .None)?
+}
+
+pub fn proxy_http_get_with_roots(
+    proxy_url: str,
+    target_url: str,
+    timeout_ms: u64,
+    max_bytes: u64,
+    cached_roots: Option<tls.TrustStore>,
+) -> (u16, Vec<u8>) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { ProxyFetchError } {
     let proxy = parse_proxy_url(proxy_url)?
     let parsed_url = http.parse_url(target_url) catch {
         _ => fail ProxyFetchError { message: "invalid target URL for proxy fetch" }
@@ -495,7 +526,7 @@ pub fn proxy_http_get(
     }
 
     if is_https {
-        return run_tls_http_get(move fd, parsed_url, head, timeout_ms, max_bytes, deadline_ns)?
+        return run_tls_http_get(move fd, parsed_url, head, timeout_ms, max_bytes, deadline_ns, cached_roots)?
     }
 
     std.sys.Net.send(fd, std.bytes.of_str(head).view_of()) catch {
@@ -514,12 +545,15 @@ pub fn proxy_http_get(
     res
 }
 
-priv fn bytes_find_crlfcrlf(buf: [u8]) -> Option<u64> {
+pub fn bytes_find_crlfcrlf_from(buf: [u8], start: u64) -> Option<u64> {
     if buf.len < 4u64 {
         return .None
     }
     let lim = buf.len - 3u64
-    for i in 0u64..lim {
+    if start >= lim {
+        return .None
+    }
+    for i in start..lim {
         if buf[i] == 13u8 && buf[i + 1u64] == 10u8 && buf[i + 2u64] == 13u8 && buf[i + 3u64] == 10u8 {
             return .Some(i)
         }
@@ -559,15 +593,13 @@ priv fn parse_status_from_head(buf: [u8]) -> u16 fails { ProxyFetchError } {
 priv fn probe_plain_status(fd: std.os.Fd, deadline_ns: u64) -> u16 needs { std.sys.Net, std.sys.Clock } fails { ProxyFetchError } {
     let rx = std.bytes.Bytes.with_capacity(512u64)
     loop {
-        if bytes_find_crlfcrlf(rx.view_of()) is .Some(_) {
-            return parse_status_from_head(rx.view_of())?
-        }
         if rx.len() >= 16_384u64 {
             fail ProxyFetchError { message: "probe response headers too large" }
         }
         if std.sys.Clock.now() >= deadline_ns {
             fail ProxyFetchError { message: "probe timed out" }
         }
+        let prev_len = rx.len()
         let n_res: Result<u64, std.sys.IoError> = try {
             std.Result.Ok(std.sys.Net.recv_upto(fd, mut rx, 1024u64)?)
         } catch {
@@ -580,6 +612,10 @@ priv fn probe_plain_status(fd: std.os.Fd, deadline_ns: u64) -> u16 needs { std.s
                         return parse_status_from_head(rx.view_of())?
                     }
                     fail ProxyFetchError { message: "probe EOF before response" }
+                }
+                let scan_from = if prev_len >= 3u64 { prev_len - 3u64 } else { 0u64 }
+                if bytes_find_crlfcrlf_from(rx.view_of(), scan_from) is .Some(_) {
+                    return parse_status_from_head(rx.view_of())?
                 }
             },
             std.Result.Err(e) => {
@@ -599,6 +635,7 @@ priv fn probe_tls_status(
     head: str,
     timeout_ms: u64,
     deadline_ns: u64,
+    cached_roots: Option<tls.TrustStore>,
 ) -> u16 needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { ProxyFetchError } {
     let sni = tls.ServerName.parse(parsed_url.host) catch {
         _ => {
@@ -606,11 +643,14 @@ priv fn probe_tls_status(
             fail ProxyFetchError { message: "invalid TLS server name ${parsed_url.host}" }
         }
     }
-    let roots = tls.TrustStore.system() catch {
-        _ => {
-            std.sys.Net.close_quiet(move fd)
-            fail ProxyFetchError { message: "failed to load system TLS roots" }
-        }
+    let roots = match cached_roots {
+        .Some(r) => r.clone(),
+        .None => tls.TrustStore.system() catch {
+            _ => {
+                std.sys.Net.close_quiet(move fd)
+                fail ProxyFetchError { message: "failed to load system TLS roots" }
+            }
+        },
     }
     let rand_bytes = std.sys.Random.bytes(32u64) catch {
         _ => {
@@ -656,16 +696,6 @@ priv fn probe_tls_status(
 
     let rx = std.bytes.Bytes.with_capacity(512u64)
     loop {
-        if bytes_find_crlfcrlf(rx.view_of()) is .Some(_) {
-            let st = parse_status_from_head(rx.view_of()) catch {
-                e => {
-                    stream.close()
-                    fail e
-                }
-            }
-            stream.close()
-            return st
-        }
         if rx.len() >= 16_384u64 {
             stream.close()
             fail ProxyFetchError { message: "TLS probe headers too large" }
@@ -674,10 +704,23 @@ priv fn probe_tls_status(
             stream.close()
             fail ProxyFetchError { message: "TLS probe timed out" }
         }
+        let prev_len = rx.len()
         let (next_s, flow) = stream.read(mut rx)
         stream = next_s
         match flow {
-            tls.io.Flow.Moved { .. } => (),
+            tls.io.Flow.Moved { .. } => {
+                let scan_from = if prev_len >= 3u64 { prev_len - 3u64 } else { 0u64 }
+                if bytes_find_crlfcrlf_from(rx.view_of(), scan_from) is .Some(_) {
+                    let st = parse_status_from_head(rx.view_of()) catch {
+                        e => {
+                            stream.close()
+                            fail e
+                        }
+                    }
+                    stream.close()
+                    return st
+                }
+            },
             tls.io.Flow.Blocked => std.sys.Clock.sleep(std.time.millis(2i64)),
             tls.io.Flow.Ended => {
                 let st = parse_status_from_head(rx.view_of()) catch {
@@ -704,6 +747,15 @@ pub fn proxy_http_probe(
     proxy_url: str,
     target_url: str,
     timeout_ms: u64,
+) -> (u16, u64) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { ProxyFetchError } {
+    proxy_http_probe_with_roots(proxy_url, target_url, timeout_ms, .None)?
+}
+
+pub fn proxy_http_probe_with_roots(
+    proxy_url: str,
+    target_url: str,
+    timeout_ms: u64,
+    cached_roots: Option<tls.TrustStore>,
 ) -> (u16, u64) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { ProxyFetchError } {
     let t0 = std.sys.Clock.now()
     let proxy = parse_proxy_url(proxy_url)?
@@ -751,7 +803,7 @@ pub fn proxy_http_probe(
     }
 
     let st: u16 = if is_https {
-        probe_tls_status(move fd, parsed_url, head, timeout_ms, deadline_ns)?
+        probe_tls_status(move fd, parsed_url, head, timeout_ms, deadline_ns, cached_roots)?
     } else {
         let hbuf = std.bytes.Bytes.with_capacity(head.len())
         hbuf.push_str(head)
