@@ -105,14 +105,16 @@ pub fn filter_upstream_headers(headers: [(str, str)], strip_happ: bool) -> (str,
     let content_type: str = ""
     let out = std.bytes.Bytes.with_capacity(512u64)
     for pair in headers {
-        let k = netutil.ascii_lower(pair.0)
-        if k == "content-length" || k == "content-encoding" || k == "transfer-encoding" || k == "connection" {
+        if netutil.ascii_eq_ignore_case(pair.0, "content-length")
+            || netutil.ascii_eq_ignore_case(pair.0, "content-encoding")
+            || netutil.ascii_eq_ignore_case(pair.0, "transfer-encoding")
+            || netutil.ascii_eq_ignore_case(pair.0, "connection") {
             continue
         }
         if strip_happ && netutil.is_happ_only_header(pair.0, pair.1) {
             continue
         }
-        if k == "content-type" {
+        if netutil.ascii_eq_ignore_case(pair.0, "content-type") {
             content_type = pair.1.clone()
             continue
         }
@@ -146,11 +148,11 @@ pub fn deliver_subscription(
     short_uuid: str,
     force_xray_json: bool,
     method: http.Method,
-    user_agent: str,
-    accept: str,
+    move user_agent: str,
+    move accept: str,
     accept_encoding: str,
-    client_ip: str,
-    hwid_headers: Vec<(str, str)>,
+    move client_ip: str,
+    move hwid_headers: Vec<(str, str)>,
     now_ns: u64,
 ) -> http.Response needs { http.Client, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Fs } {
     let is_head = method is http.Method.Head
@@ -174,18 +176,11 @@ pub fn deliver_subscription(
             }
         }
     }
-    let stale_fallback: Option<CachedSubEntry> = .None
+    let stale_entry: Option<CachedSubEntry> = .None
     if scache.enabled {
-        match scache.lookup(cache_key, now_ns) {
-            .Fresh(entry) => {
-                return build_cached_response(move entry, is_head, accept_gzip, "HIT")
-            },
-            .Stale(entry) => {
-                if scache.is_breaker_open(now_ns) {
-                    return build_cached_response(move entry, is_head, accept_gzip, "STALE")
-                }
-                stale_fallback = .Some(entry)
-            },
+        match scache.try_serve(cache_key, is_head, accept_gzip, now_ns) {
+            .Hit(resp) => return resp,
+            .StaleNeedsRevalidate(entry) => { stale_entry = .Some(move entry) },
             .Miss => (),
         }
     }
@@ -197,19 +192,25 @@ pub fn deliver_subscription(
         "/api/sub/${short_uuid}"
     }
 
+    let merge_ctx: Option<(str, str, str, Vec<(str, str)>)> = if cfg.merge_linked_subs {
+        .Some((user_agent.clone(), accept.clone(), client_ip.clone(), hwid_headers.clone()))
+    } else {
+        .None
+    }
+
     let upstream = pcache.forward_subscription(cfg, panel.ForwardSubReq {
         path: sub_path,
         method: method,
-        user_agent: user_agent.clone(),
-        accept: accept.clone(),
-        client_ip: client_ip.clone(),
-        hwid_headers: hwid_headers.clone(),
+        user_agent: move user_agent,
+        accept: move accept,
+        client_ip: move client_ip,
+        hwid_headers: move hwid_headers,
         strip_happ: !is_happ,
     }, now_ns) catch {
         e => {
             scache.trip_breaker(now_ns)
-            if stale_fallback is .Some(stale_entry) {
-                return build_cached_response(move stale_entry, is_head, accept_gzip, "STALE")
+            if stale_entry is .Some(entry) {
+                return build_cached_response(move entry, is_head, accept_gzip, "STALE")
             }
             let status: u16 = if e.timed_out { 504u16 } else { 502u16 }
             return http.Response {
@@ -223,8 +224,8 @@ pub fn deliver_subscription(
 
     if upstream.status >= 500u16 {
         scache.trip_breaker(now_ns)
-        if stale_fallback is .Some(stale_entry) {
-            return build_cached_response(move stale_entry, is_head, accept_gzip, "STALE")
+        if stale_entry is .Some(entry) {
+            return build_cached_response(move entry, is_head, accept_gzip, "STALE")
         }
     } else if upstream.status >= 400u16 {
         scache.reset_breaker()
@@ -237,24 +238,22 @@ pub fn deliver_subscription(
 
     if upstream.status == 200u16 && !is_head {
         let spec_sh = istore.get_spec_shared(now_ns)
-        let (has_hosts, needed_squads, needs_trust, has_append, has_uri_mounts) = std.sync.Shared.with(spec_sh) { sp =>
+        let (has_hosts, has_append, has_uri_mounts, access) = std.sync.Shared.with(spec_sh) { sp =>
+            let need_access = cfg.merge_linked_subs || sp.needed_squads.len() > 0u64 || sp.needs_trust
+            let acc = if !cfg.remnawave_token.is_empty() && need_access {
+                pcache.check_user_access(short_uuid, sp.needed_squads.view_of(), sp.needs_trust, now_ns)
+            } else {
+                panel.UserAccessInfo { matched_squads: [], trust_code: "", trust_level: 0i64, linked_ids: .None }
+            }
             (
                 sp.hosts.len() > 0u64,
-                sp.needed_squads.clone(),
-                sp.needs_trust,
                 sp.has_append_mounts,
                 sp.has_uri_mounts,
+                acc,
             )
         }
 
-        let need_access = cfg.merge_linked_subs || needed_squads.len() > 0u64 || needs_trust
-        let access = if !cfg.remnawave_token.is_empty() && need_access {
-            pcache.check_user_access(short_uuid, needed_squads.view_of(), needs_trust, now_ns)
-        } else {
-            panel.UserAccessInfo { matched_squads: [], trust_code: "", trust_level: 0i64, linked_ids: .None }
-        }
-
-        if cfg.merge_linked_subs {
+        if merge_ctx is .Some(mc) {
             if access.linked_ids is .Some(linked_ids) {
                 let child_bodies: Vec<Vec<u8>> = []
                 for cid in linked_ids {
@@ -269,10 +268,10 @@ pub fn deliver_subscription(
                                 .Some(pcache.forward_subscription(cfg, panel.ForwardSubReq {
                                     path: cpath,
                                     method: http.Method.Get,
-                                    user_agent: user_agent.clone(),
-                                    accept: accept.clone(),
-                                    client_ip: client_ip.clone(),
-                                    hwid_headers: hwid_headers.clone(),
+                                    user_agent: mc.0.clone(),
+                                    accept: mc.1.clone(),
+                                    client_ip: mc.2.clone(),
+                                    hwid_headers: mc.3.clone(),
                                     strip_happ: !is_happ,
                                 }, now_ns)?)
                             } catch {
@@ -331,24 +330,23 @@ pub fn deliver_subscription(
             let kind = doc.kind
             if kind is .Opaque {
                 if may_inject && has_uri_mounts {
-                    let mounts_copy = std.sync.Shared.with(spec_sh) { sp => sp.hosts.clone() }
-                    let resolved: Vec<injector.ResolvedMount> = []
-                    for h in mounts_copy {
-                        if !h.uri.enabled { continue }
-                        if !injector.user_has_squad(access.matched_squads.view_of(), h.squad_uuid) { continue }
-                        let act = h.resolve_action(access.trust_code, access.trust_level)
-                        if act is .Keep { continue }
-                        let payload_opt: Option<injector.SourcePayload> = match act {
-                            .UseSource(sname) => {
-                                let src_opt = std.sync.Shared.with(spec_sh) { sp => sp.find_source(sname) }
-                                match src_opt {
+                    let resolved: Vec<injector.ResolvedMount> = std.sync.Shared.with(spec_sh) { sp =>
+                        let out: Vec<injector.ResolvedMount> = []
+                        for h in sp.hosts {
+                            if !h.uri.enabled { continue }
+                            if !injector.user_has_squad(access.matched_squads.view_of(), h.squad_uuid) { continue }
+                            let act = h.resolve_action(access.trust_code, access.trust_level)
+                            if act is .Keep { continue }
+                            let payload_opt: Option<injector.SourcePayload> = match act {
+                                .UseSource(sname) => match sp.find_source(sname) {
                                     .Some(src) => istore.get_payload(src, now_ns),
                                     .None => .None,
-                                }
-                            },
-                            _ => .None,
+                                },
+                                _ => .None,
+                            }
+                            out.push(injector.ResolvedMount { mount: h.clone(), action: act, payload: payload_opt })
                         }
-                        resolved.push(injector.ResolvedMount { mount: h.clone(), action: act, payload: payload_opt })
+                        out
                     }
                     if resolved.len() > 0u64 {
                         let (updated_uri, ch) = injector.apply_uri_mounts(final_body.view_of(), resolved.view_of())
@@ -362,56 +360,59 @@ pub fn deliver_subscription(
                 let mutated = false
 
                 if may_inject {
-                    let mounts_copy = std.sync.Shared.with(spec_sh) { sp => sp.hosts.clone() }
-                    for h in mounts_copy {
-                        if !injector.user_has_squad(access.matched_squads.view_of(), h.squad_uuid) {
-                            continue
-                        }
-                        let act = h.resolve_action(access.trust_code, access.trust_level)
-                        if act is .Keep {
-                            continue
-                        }
-                        let payload_opt: Option<injector.SourcePayload> = match act {
-                            .UseSource(sname) => {
-                                let src_opt = std.sync.Shared.with(spec_sh) { sp => sp.find_source(sname) }
-                                match src_opt {
+                    let (next_root, next_mut) = std.sync.Shared.with(spec_sh) { sp =>
+                        let r = std.mem.replace(mut root, codec.JsonVal.Null)
+                        let m = mutated
+                        for h in sp.hosts {
+                            if !injector.user_has_squad(access.matched_squads.view_of(), h.squad_uuid) {
+                                continue
+                            }
+                            let act = h.resolve_action(access.trust_code, access.trust_level)
+                            if act is .Keep {
+                                continue
+                            }
+                            let payload_opt: Option<injector.SourcePayload> = match act {
+                                .UseSource(sname) => match sp.find_source(sname) {
                                     .Some(src) => istore.get_payload(src, now_ns),
                                     .None => .None,
-                                }
-                            },
-                            _ => .None,
+                                },
+                                _ => .None,
+                            }
+                            match kind {
+                                .Xray => {
+                                    let host_tpl = if (h.mode is .Append) && !h.xray.template_host.is_empty() {
+                                        pcache.get_host_template(cfg, h.xray.template_host, now_ns)
+                                    } else {
+                                        panel.HostTemplateInfo { template: .None, remark: "" }
+                                    }
+                                    let (u_root, ch) = injector.apply_xray_mount(
+                                        move r,
+                                        h,
+                                        act,
+                                        move payload_opt,
+                                        move host_tpl.template,
+                                        host_tpl.remark,
+                                    )
+                                    r = u_root
+                                    if ch { m = true }
+                                },
+                                .SingBox => {
+                                    let (u_root, ch) = injector.apply_singbox_mount(move r, h, act, move payload_opt)
+                                    r = u_root
+                                    if ch { m = true }
+                                },
+                                .Mihomo => {
+                                    let (u_root, ch) = injector.apply_mihomo_mount(move r, h, act, move payload_opt)
+                                    r = u_root
+                                    if ch { m = true }
+                                },
+                                .Opaque => (),
+                            }
                         }
-                        match kind {
-                            .Xray => {
-                                let host_tpl = if (h.mode is .Append) && !h.xray.template_host.is_empty() {
-                                    pcache.get_host_template(cfg, h.xray.template_host, now_ns)
-                                } else {
-                                    panel.HostTemplateInfo { template: .None, remark: "" }
-                                }
-                                let (u_root, ch) = injector.apply_xray_mount(
-                                    move root,
-                                    h,
-                                    act,
-                                    move payload_opt,
-                                    move host_tpl.template,
-                                    host_tpl.remark,
-                                )
-                                root = u_root
-                                if ch { mutated = true }
-                            },
-                            .SingBox => {
-                                let (u_root, ch) = injector.apply_singbox_mount(move root, h, act, move payload_opt)
-                                root = u_root
-                                if ch { mutated = true }
-                            },
-                            .Mihomo => {
-                                let (u_root, ch) = injector.apply_mihomo_mount(move root, h, act, move payload_opt)
-                                root = u_root
-                                if ch { mutated = true }
-                            },
-                            .Opaque => (),
-                        }
+                        (r, m)
                     }
+                    root = next_root
+                    mutated = next_mut
                 }
 
                 if want_geo && (kind is .Xray) {

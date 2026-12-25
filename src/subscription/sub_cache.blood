@@ -1,7 +1,7 @@
 namespace subscription;
 
 pub const SUB_CACHE_SHARDS: u64 = 16u64
-pub const SUB_CACHE_GZIP_LEVEL: u8 = 6u8
+pub const SUB_CACHE_GZIP_LEVEL: u8 = 3u8
 pub const SUB_CACHE_ENTRY_OVERHEAD: u64 = 256u64
 
 pub struct CachedSubEntry {
@@ -18,12 +18,23 @@ pub enum SubCacheLookup {
     Stale(CachedSubEntry),
 }
 
+pub enum SubCacheServe {
+    Miss,
+    Hit(http.Response),
+    StaleNeedsRevalidate(CachedSubEntry),
+}
+
+priv enum TryServeLocked {
+    Ready(SubCacheServe),
+    Decompress(CachedSubEntry, str),
+}
+
 pub struct SubCache {
     pub enabled: bool,
     pub soft_ttl_ns: u64,
     pub breaker_ns: u64,
     pub shards: cache.ShardedCache<str, CachedSubEntry>,
-    pub breaker_until_ns: std.sync.Mutex<u64>,
+    pub breaker_until_ns: std.sync.Shared<std.sync.Atomic<u64>>,
 }
 
 pub fn SubCache.new(cfg: config.Config) -> SubCache fails { config.ConfigError } {
@@ -59,13 +70,13 @@ pub fn SubCache.new(cfg: config.Config) -> SubCache fails { config.ConfigError }
         soft_ttl_ns: cfg.sub_cache_ttl_secs * 1_000_000_000u64,
         breaker_ns: cfg.sub_cache_breaker_secs * 1_000_000_000u64,
         shards: shards,
-        breaker_until_ns: std.sync.Mutex.new(0u64),
+        breaker_until_ns: std.sync.Shared.new_atomic(0u64),
     }
 }
 
 pub fn SubCache.close(move sc: SubCache) {
     cache.ShardedCache.close(move sc.shards)
-    let _ = std.sync.Mutex.into_inner(move sc.breaker_until_ns)
+    std.sync.Shared.release_atomic(move sc.breaker_until_ns)
 }
 
 pub fn normalize_client_class(user_agent: str, accept: str) -> str {
@@ -136,7 +147,7 @@ pub fn SubCache.lookup(sc: SubCache, key: str, now_ns: u64) -> SubCacheLookup {
         return SubCacheLookup.Miss
     }
     let entry_opt = std.sync.Mutex.with(sc.shards.shard_for_str(key)) { mut shard =>
-        shard.get_at(key.clone(), now_ns)
+        shard.get_at(key, now_ns)
     }
     let .Some(entry) = entry_opt else {
         return SubCacheLookup.Miss
@@ -145,16 +156,81 @@ pub fn SubCache.lookup(sc: SubCache, key: str, now_ns: u64) -> SubCacheLookup {
         && now_ns >= entry.fetched_ns
         && (now_ns - entry.fetched_ns) < sc.soft_ttl_ns
     if is_fresh {
-        return SubCacheLookup.Fresh(entry)
+        return SubCacheLookup.Fresh(move entry)
     }
-    SubCacheLookup.Stale(entry)
+    SubCacheLookup.Stale(move entry)
+}
+
+pub fn SubCache.try_serve(
+    sc: SubCache,
+    key: str,
+    is_head: bool,
+    accept_gzip: bool,
+    now_ns: u64,
+) -> SubCacheServe {
+    if !sc.enabled {
+        return SubCacheServe.Miss
+    }
+    let breaker_open = sc.is_breaker_open(now_ns)
+    let soft_ttl_ns = sc.soft_ttl_ns
+    let locked = std.sync.Mutex.with(sc.shards.shard_for_str(key)) { mut shard =>
+        shard.with_get_mut_at(key, now_ns) { mut entry =>
+            let is_fresh = soft_ttl_ns > 0u64
+                && now_ns >= entry.fetched_ns
+                && (now_ns - entry.fetched_ns) < soft_ttl_ns
+            if is_fresh {
+                if is_head || accept_gzip {
+                    return TryServeLocked.Ready(SubCacheServe.Hit(build_cached_response_ref(entry, is_head, accept_gzip, "HIT")))
+                }
+                return TryServeLocked.Decompress(entry.clone(), "HIT")
+            }
+            if breaker_open {
+                if is_head || accept_gzip {
+                    return TryServeLocked.Ready(SubCacheServe.Hit(build_cached_response_ref(entry, is_head, accept_gzip, "STALE")))
+                }
+                return TryServeLocked.Decompress(entry.clone(), "STALE")
+            }
+            TryServeLocked.Ready(SubCacheServe.StaleNeedsRevalidate(entry.clone()))
+        }
+    }
+    match locked {
+        .Some(.Ready(served)) => served,
+        .Some(.Decompress(entry, cache_state)) => SubCacheServe.Hit(build_cached_response(move entry, false, false, cache_state)),
+        .None => SubCacheServe.Miss,
+    }
+}
+
+pub fn SubCache.serve_stale(
+    sc: SubCache,
+    key: str,
+    is_head: bool,
+    accept_gzip: bool,
+    now_ns: u64,
+) -> Option<http.Response> {
+    if !sc.enabled {
+        return .None
+    }
+    if is_head || accept_gzip {
+        return std.sync.Mutex.with(sc.shards.shard_for_str(key)) { mut shard =>
+            shard.with_get_mut_at(key, now_ns) { mut entry =>
+                build_cached_response_ref(entry, is_head, accept_gzip, "STALE")
+            }
+        }
+    }
+    let entry_opt = std.sync.Mutex.with(sc.shards.shard_for_str(key)) { mut shard =>
+        shard.get_at(key, now_ns)
+    }
+    let .Some(entry) = entry_opt else {
+        return .None
+    }
+    .Some(build_cached_response(move entry, false, false, "STALE"))
 }
 
 pub fn SubCache.put(
     sc: SubCache,
     key: str,
-    content_type: str,
-    headers: str,
+    move content_type: str,
+    move headers: str,
     raw_body: [u8],
     now_ns: u64,
 ) {
@@ -164,14 +240,15 @@ pub fn SubCache.put(
     let gzip_body = std.compress.gzip.compress_level(raw_body, SUB_CACHE_GZIP_LEVEL)
     let weight = key.len() + content_type.len() + headers.len() + gzip_body.len() + SUB_CACHE_ENTRY_OVERHEAD
     let entry = CachedSubEntry {
-        content_type: content_type.clone(),
-        headers: headers.clone(),
+        content_type: move content_type,
+        headers: move headers,
         gzip_body: gzip_body,
         raw_len: raw_body.len,
         fetched_ns: now_ns,
     }
+    let owned_key = key.clone()
     let _ = std.sync.Mutex.with(sc.shards.shard_for_str(key)) { mut shard =>
-        shard.put_weighted_at(key.clone(), move entry, weight, now_ns)
+        shard.put_weighted_at(move owned_key, move entry, weight, now_ns)
     }
 }
 
@@ -180,7 +257,7 @@ pub fn SubCache.remove(sc: SubCache, key: str, now_ns: u64) {
         return ()
     }
     let _ = std.sync.Mutex.with(sc.shards.shard_for_str(key)) { mut shard =>
-        shard.remove_at(key.clone(), now_ns)
+        shard.remove_at(key, now_ns)
     }
 }
 
@@ -188,9 +265,10 @@ pub fn SubCache.is_breaker_open(sc: SubCache, now_ns: u64) -> bool {
     if !sc.enabled || sc.breaker_ns == 0u64 {
         return false
     }
-    std.sync.Mutex.with(sc.breaker_until_ns) { until_ns =>
-        now_ns < until_ns
+    let until_ns = std.sync.Shared.with(sc.breaker_until_ns) { a =>
+        a.load(std.sync.Ordering.Acquire)
     }
+    now_ns < until_ns
 }
 
 pub fn SubCache.trip_breaker(sc: SubCache, now_ns: u64) {
@@ -198,9 +276,19 @@ pub fn SubCache.trip_breaker(sc: SubCache, now_ns: u64) {
         return ()
     }
     let target = now_ns + sc.breaker_ns
-    std.sync.Mutex.with(sc.breaker_until_ns) { mut until_ns =>
-        if target > until_ns {
-            until_ns = target
+    std.sync.Shared.with(sc.breaker_until_ns) { a =>
+        let cur = a.load(std.sync.Ordering.Acquire)
+        while target > cur {
+            let (prev, ok) = a.compare_exchange(
+                cur,
+                target,
+                std.sync.Ordering.AcqRel,
+                std.sync.Ordering.Acquire,
+            )
+            if ok {
+                break
+            }
+            cur = prev
         }
     }
 }
@@ -209,8 +297,49 @@ pub fn SubCache.reset_breaker(sc: SubCache) {
     if !sc.enabled {
         return ()
     }
-    std.sync.Mutex.with(sc.breaker_until_ns) { mut until_ns =>
-        until_ns = 0u64
+    std.sync.Shared.with(sc.breaker_until_ns) { a =>
+        a.store(0u64, std.sync.Ordering.Release)
+    }
+}
+
+pub fn build_cached_response_ref(
+    entry: CachedSubEntry,
+    is_head: bool,
+    accept_gzip: bool,
+    cache_state: str,
+) -> http.Response {
+    if is_head {
+        let hdrs = "${entry.headers}X-Pulse-Cache: ${cache_state}\r\n"
+        return http.Response {
+            status: 200u16,
+            content_type: entry.content_type.clone(),
+            headers: hdrs,
+            body: http.Body.Bytes([]),
+        }
+    }
+    if accept_gzip {
+        let hdrs = "${entry.headers}Content-Encoding: gzip\r\nVary: Accept-Encoding\r\nX-Pulse-Cache: ${cache_state}\r\n"
+        return http.Response {
+            status: 200u16,
+            content_type: entry.content_type.clone(),
+            headers: hdrs,
+            body: http.Body.Bytes(entry.gzip_body.clone()),
+        }
+    }
+    let plain = std.compress.gzip.decompress(entry.gzip_body.view_of(), config.MAX_UPSTREAM_BODY) catch {
+        _ => return http.Response {
+            status: 500u16,
+            content_type: "text/plain; charset=utf-8",
+            headers: "",
+            body: http.Body.Text("cache decompression error"),
+        }
+    }
+    let hdrs = "${entry.headers}Vary: Accept-Encoding\r\nX-Pulse-Cache: ${cache_state}\r\n"
+    http.Response {
+        status: 200u16,
+        content_type: entry.content_type.clone(),
+        headers: hdrs,
+        body: http.Body.Bytes(plain),
     }
 }
 

@@ -55,11 +55,7 @@ pub fn handle_tv_sendcode(
     now_ns: u64,
 ) -> http.Response needs { http.Client } {
     if !cfg.subpage_config_uuid.is_empty() {
-        let enabled = match pcache.get_subpage_config(cfg, cfg.subpage_config_uuid, now_ns) {
-            .Some(sc) => sc.tv_enabled,
-            .None => false,
-        }
-        if !enabled {
+        if !pcache.is_tv_enabled(cfg, cfg.subpage_config_uuid, now_ns) {
             return http.Response {
                 status: 404u16,
                 content_type: "application/json",

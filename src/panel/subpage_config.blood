@@ -103,13 +103,19 @@ pub fn parse_subpage_config_templates(raw_json: [u8]) -> ParsedSubpageConfig {
     let tv_on = subpage_config_has_happ_tv(raw_json)
     let doc = codec.json_parse(raw_json) catch { _ => return empty_subpage_config(tv_on) }
     let .Obj(top) = doc else { return empty_subpage_config(tv_on) }
-    let resp_v = codec.json_obj_get(top.view_of(), "response") ?? codec.JsonVal.Obj(top.clone())
-    let .Obj(rf) = resp_v else { return empty_subpage_config(tv_on) }
-    let cfg_v = codec.json_obj_get(rf.view_of(), "config") ?? codec.JsonVal.Obj(rf.clone())
-    let .Obj(cf) = cfg_v else { return empty_subpage_config(tv_on) }
+    let rf: [codec.JsonField] = match codec.json_obj_get(top.view_of(), "response") {
+        .Some(.Obj(inner)) => inner.view_of(),
+        .Some(_) => return empty_subpage_config(tv_on),
+        .None => top.view_of(),
+    }
+    let cf: [codec.JsonField] = match codec.json_obj_get(rf, "config") {
+        .Some(.Obj(inner)) => inner.view_of(),
+        .Some(_) => return empty_subpage_config(tv_on),
+        .None => rf,
+    }
 
     let primary_locale = "ru"
-    if codec.json_obj_get(cf.view_of(), "locales") is .Some(.Arr(locs)) {
+    if codec.json_obj_get(cf, "locales") is .Some(.Arr(locs)) {
         if locs.len() > 0u64 {
             if locs[0u64] is .Str(l0) {
                 if !l0.is_empty() { primary_locale = l0.clone() }
@@ -120,13 +126,13 @@ pub fn parse_subpage_config_templates(raw_json: [u8]) -> ParsedSubpageConfig {
     let title = ""
     let logo_url = ""
     let support_url = ""
-    if codec.json_obj_get(cf.view_of(), "brandingSettings") is .Some(.Obj(bf)) {
+    if codec.json_obj_get(cf, "brandingSettings") is .Some(.Obj(bf)) {
         title = codec.json_obj_get_str(bf.view_of(), "title") ?? ""
         logo_url = codec.json_obj_get_str(bf.view_of(), "logoUrl") ?? ""
         support_url = codec.json_obj_get_str(bf.view_of(), "supportUrl") ?? ""
     }
     if title.is_empty() {
-        if codec.json_obj_get(cf.view_of(), "branding") is .Some(.Obj(bf2)) {
+        if codec.json_obj_get(cf, "branding") is .Some(.Obj(bf2)) {
             title = codec.json_obj_get_str(bf2.view_of(), "title") ?? ""
             if logo_url.is_empty() { logo_url = codec.json_obj_get_str(bf2.view_of(), "logoUrl") ?? "" }
             if support_url.is_empty() { support_url = codec.json_obj_get_str(bf2.view_of(), "supportUrl") ?? "" }
@@ -137,7 +143,7 @@ pub fn parse_subpage_config_templates(raw_json: [u8]) -> ParsedSubpageConfig {
     let meta_description = ""
     let hide_get_link = false
     let show_connection_keys = false
-    if codec.json_obj_get(cf.view_of(), "baseSettings") is .Some(.Obj(bsf)) {
+    if codec.json_obj_get(cf, "baseSettings") is .Some(.Obj(bsf)) {
         meta_title = codec.json_obj_get_str(bsf.view_of(), "metaTitle") ?? ""
         meta_description = codec.json_obj_get_str(bsf.view_of(), "metaDescription") ?? ""
         hide_get_link = parse_bool_field(bsf.view_of(), "hideGetLinkButton", false)
@@ -145,7 +151,7 @@ pub fn parse_subpage_config_templates(raw_json: [u8]) -> ParsedSubpageConfig {
     }
 
     let platforms: Vec<SubPagePlatform> = []
-    if codec.json_obj_get(cf.view_of(), "platforms") is .Some(.Obj(pf)) {
+    if codec.json_obj_get(cf, "platforms") is .Some(.Obj(pf)) {
         let pnames: Vec<str> = ["ios", "android", "macos", "windows", "linux", "appleTV", "androidTV"]
         for pname in pnames {
             if codec.json_obj_get(pf.view_of(), pname) is .Some(.Obj(pobj)) {

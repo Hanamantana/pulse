@@ -142,3 +142,102 @@ test "sub_cache_breaker_and_remove" {
     sc.remove("revoked", t0 + 2u64 * sec)
     assert sc.lookup("revoked", t0 + 3u64 * sec) is .Miss
 }
+
+test "sub_cache_try_serve_and_serve_stale" {
+    let cfg = test_cache_cfg(1_048_576u64, 60u64, 300u64, 10u64)
+    let sc = SubCache.new(cfg) catch { _ => { assert false; return () } }
+    defer SubCache.close(move sc)
+
+    let sec = 1_000_000_000u64
+    let t0 = 500u64 * sec
+    let raw_text = "proxies:\n  - name: edge-1\n    type: vless\n"
+    let raw_bytes = std.bytes.of_str(raw_text)
+    sc.put("k_serve", "text/yaml", "profile-title: test\r\n", raw_bytes.view_of(), t0)
+
+    // Fresh HEAD hit (zero gzip_body copy)
+    if sc.try_serve("k_serve", true, true, t0 + 10u64 * sec) is .Hit(resp_head) {
+        assert resp_head.status == 200u16
+        assert resp_head.headers.contains("X-Pulse-Cache: HIT")
+        if resp_head.body is http.Body.Bytes(b) {
+            assert b.len() == 0u64
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+
+    // Fresh plain hit (direct decompress without cloning gzip_body)
+    if sc.try_serve("k_serve", false, false, t0 + 20u64 * sec) is .Hit(resp_plain) {
+        assert resp_plain.status == 200u16
+        assert resp_plain.headers.contains("X-Pulse-Cache: HIT")
+        if resp_plain.body is http.Body.Bytes(b) {
+            let s = std.text.from_utf8_slice(b.view_of()) catch { _ => { assert false; return () } }
+            assert s == raw_text
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+
+    // Stale with breaker closed -> StaleNeedsRevalidate with owned fallback entry
+    if sc.try_serve("k_serve", false, true, t0 + 70u64 * sec) is .StaleNeedsRevalidate(stale_entry) {
+        // Fallback survives cache eviction during upstream revalidation
+        sc.remove("k_serve", t0 + 71u64 * sec)
+        assert sc.lookup("k_serve", t0 + 71u64 * sec) is .Miss
+        let resp_fallback = build_cached_response(move stale_entry, false, false, "STALE")
+        assert resp_fallback.headers.contains("X-Pulse-Cache: STALE")
+        if resp_fallback.body is http.Body.Bytes(b) {
+            let s = std.text.from_utf8_slice(b.view_of()) catch { _ => { assert false; return () } }
+            assert s == raw_text
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+
+    // Re-insert for serve_stale and breaker-open checks
+    sc.put("k_serve", "text/yaml", "profile-title: test\r\n", raw_bytes.view_of(), t0)
+
+    // Explicit serve_stale fallback (decompresses outside shard lock)
+    if sc.serve_stale("k_serve", false, false, t0 + 71u64 * sec) is .Some(resp_stale) {
+        assert resp_stale.headers.contains("X-Pulse-Cache: STALE")
+        if resp_stale.body is http.Body.Bytes(b) {
+            let s = std.text.from_utf8_slice(b.view_of()) catch { _ => { assert false; return () } }
+            assert s == raw_text
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+
+    // Stale with breaker open -> immediate STALE Hit
+    sc.trip_breaker(t0 + 72u64 * sec)
+    if sc.try_serve("k_serve", false, true, t0 + 75u64 * sec) is .Hit(resp_brk) {
+        assert resp_brk.headers.contains("Content-Encoding: gzip")
+        assert resp_brk.headers.contains("X-Pulse-Cache: STALE")
+    } else {
+        assert false
+    }
+}
+
+test "filter_upstream_headers_zero_alloc_ci" {
+    let hdrs: Vec<(str, str)> = [
+        ("Content-Type", "application/json"),
+        ("CONTENT-LENGTH", "123"),
+        ("Content-Encoding", "gzip"),
+        ("Transfer-Encoding", "chunked"),
+        ("Connection", "keep-alive"),
+        ("Profile-Title", "MySub"),
+    ]
+    let (ct, extra) = filter_upstream_headers(hdrs.view_of(), false)
+    assert ct == "application/json"
+    assert extra.contains("Profile-Title: MySub\r\n")
+    assert !extra.contains("CONTENT-LENGTH")
+    assert !extra.contains("Content-Encoding")
+    assert !extra.contains("Transfer-Encoding")
+    assert !extra.contains("Connection")
+}
