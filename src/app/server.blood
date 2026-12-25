@@ -13,6 +13,7 @@ pub struct PulseState {
     pub gstore: georoute.GeoStore,
     pub scache: subscription.SubCache,
     pub tv_limiter: TvLimiter,
+    pub tpl_cache: page.PageTemplateCache,
 }
 
 priv fn extract_hwid_headers(req: http.Request) -> Vec<(str, str)> {
@@ -115,7 +116,7 @@ pub fn handle_pulse_request(
 
         if rid == ROUTE_SUB && is_browser_request(ua, accept) {
             let host_hdr = req.header("x-forwarded-host") ?? req.header("host") ?? ""
-            let resp = page.render_subscription_page(state.cfg, state.pcache, short_uuid, host_hdr, now_ns)
+            let resp = page.render_subscription_page(state.cfg, state.pcache, state.tpl_cache, short_uuid, host_hdr, now_ns)
             return http.Outcome.Reply(resp)
         }
 

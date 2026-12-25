@@ -185,3 +185,177 @@ proxy-groups:
         assert !ud_str.contains("Reserve")
     }
 }
+
+priv fn test_injector_cfg(injectors_file: str) -> config.Config {
+    config.Config {
+        remnawave_url: "http://127.0.0.1:3000",
+        remnawave_token: "",
+        listen_ip: 0x7f000001u32,
+        listen_port: 4000u16,
+        listen_raw: "127.0.0.1:4000",
+        trusted_proxies: [],
+        log_level: "info",
+        expose_json: true,
+        merge_linked_subs: true,
+        injectors_file: injectors_file.clone(),
+        subpage_config_uuid: "",
+        page_template_file: "",
+        page_title: "Subscription",
+        tv_base_url: "https://check.happ.su/sendtv",
+        xray_bin: "/usr/local/bin/xray",
+        metrics_listen_raw: "",
+        metrics_listen_ip: 0u32,
+        metrics_listen_port: 0u16,
+        sub_cache_max_bytes: 1_048_576u64,
+        sub_cache_ttl_secs: 60u64,
+        sub_cache_stale_tti_secs: 300u64,
+        sub_cache_breaker_secs: 10u64,
+    }
+}
+
+test "spec_stat_guard_and_watched_paths" {
+    provide { std.sys.Host } {
+        let base_dir = "/work/tmp/pulse_spec_stat_test"
+        std.sys.Fs.make_dir_all(base_dir)?
+        let feed_path = "${base_dir}/feed.txt"
+        let yaml_path = "${base_dir}/injectors.yaml"
+
+        let feed_v1 = "trojan://pw1@10.1.1.1:443?sni=a.example.com#A\n"
+        std.sys.Fs.write(feed_path, std.bytes.of_str(feed_v1))?
+
+        let yml = """
+sources:
+  local_feed:
+    type: uri_feed
+    file: /work/tmp/pulse_spec_stat_test/feed.txt
+    tag_prefix: lf
+hosts:
+  - name: "Anchor"
+    mode: replace_host
+    source: local_feed
+"""
+        std.sys.Fs.write(yaml_path, std.bytes.of_str(yml))?
+
+        let spec = parse_injector_spec_bytes(std.bytes.of_str(yml).view_of())?
+        let watched = collect_spec_watched_paths(yaml_path, spec)
+        assert watched.len() == 2u64
+        let stamps = stat_watched_paths(watched.view_of())
+        assert stamps_unchanged(stamps.view_of())
+
+        // Verify InjectorStore.get_spec_shared reuses cached spec when unchanged
+        // and reloads after 5s when referenced local uri_feed file changes
+        let store = InjectorStore.new(test_injector_cfg(yaml_path.clone()))?
+        defer InjectorStore.close(move store)
+        let t0: u64 = 10_000_000_000u64
+        let sh1 = store.get_spec_shared(t0)
+        let n1 = std.sync.Shared.with(sh1) { s =>
+            match s.find_source("local_feed") {
+                .Some(src) => match src.static_payload {
+                    .Some(p) => p.uris.len(),
+                    .None => 0u64,
+                },
+                .None => 0u64,
+            }
+        }
+        assert n1 == 1u64
+        std.sync.Shared.release(move sh1)
+
+        // Modifying the referenced local uri_feed file invalidates the stat guard
+        let feed_v2 = "trojan://pw1@10.1.1.1:443?sni=a.example.com#A\ntrojan://pw2@10.2.2.2:443?sni=b.example.com#B\n"
+        std.sys.Fs.write(feed_path, std.bytes.of_str(feed_v2))?
+        assert !stamps_unchanged(stamps.view_of())
+
+        let sh2 = store.get_spec_shared(t0 + 6_000_000_000u64)
+        let n2 = std.sync.Shared.with(sh2) { s =>
+            match s.find_source("local_feed") {
+                .Some(src) => match src.static_payload {
+                    .Some(p) => p.uris.len(),
+                    .None => 0u64,
+                },
+                .None => 0u64,
+            }
+        }
+        assert n2 == 2u64
+        std.sync.Shared.release(move sh2)
+
+        std.sys.Fs.remove(feed_path) catch { _ => () }
+        std.sys.Fs.remove(yaml_path) catch { _ => () }
+    }
+}
+
+test "probe_results_shared_prune_and_fingerprint" {
+    provide { std.sys.Host } {
+        let p1 = SourcePayload {
+            xray_outbounds: [codec.JsonVal.Raw("{\"tag\":\"a\",\"protocol\":\"vless\"}")],
+            singbox_outbounds: [],
+            singbox_tags: [],
+            mihomo_proxies: [],
+            mihomo_names: [],
+            uris: ["vless://a"],
+        }
+        let p2 = SourcePayload {
+            xray_outbounds: [codec.JsonVal.Raw("{\"tag\":\"b\",\"protocol\":\"vless\"}")],
+            singbox_outbounds: [],
+            singbox_tags: [],
+            mihomo_proxies: [],
+            mihomo_names: [],
+            uris: ["vless://b"],
+        }
+        let fp1 = fingerprint_source_payload(p1)
+        let fp1_again = fingerprint_source_payload(p1)
+        let fp2 = fingerprint_source_payload(p2)
+        assert fp1 == fp1_again
+        assert fp1 != fp2
+
+        let store = InjectorStore.new(test_injector_cfg(""))?
+
+        store.set_probe_result(ProbeSourceResult {
+            source_name: "s1",
+            cache_key: "k1",
+            payload: std.sync.Shared.new(p1),
+            nodes_total: 1u64,
+            nodes_up: 1u64,
+            min_ms: 42u64,
+            p50_ms: 42u64,
+            stats: [ProbeNodeStat { tag: "a", address: "1.1.1.1:443", up: true, latency_ms: 42u64 }],
+            updated_ns: 100u64,
+        })
+        store.set_probe_result(ProbeSourceResult {
+            source_name: "s2",
+            cache_key: "k2",
+            payload: std.sync.Shared.new(p2),
+            nodes_total: 1u64,
+            nodes_up: 1u64,
+            min_ms: 55u64,
+            p50_ms: 55u64,
+            stats: [ProbeNodeStat { tag: "b", address: "2.2.2.2:443", up: true, latency_ms: 55u64 }],
+            updated_ns: 200u64,
+        })
+
+        // O(1) Shared lookup for s1
+        match store.get_probed_payload_shared("s1", "k1") {
+            .Some(sh) => {
+                let u0 = std.sync.Shared.with(sh) { sp => sp.uris[0u64].clone() }
+                assert u0 == "vless://a"
+                std.sync.Shared.release(move sh)
+            },
+            .None => { assert false },
+        }
+
+        // Short-circuit prune when all active
+        let both: Vec<str> = ["s1", "s2"]
+        store.prune_probe_results(both.view_of())
+        let m_both = store.snapshot_probe_metrics()
+        assert m_both.len() == 2u64
+
+        // Prune s2
+        let only_s1: Vec<str> = ["s1"]
+        store.prune_probe_results(only_s1.view_of())
+        let m_one = store.snapshot_probe_metrics()
+        assert m_one.len() == 1u64
+        assert m_one[0u64].source_name == "s1"
+        assert m_one[0u64].min_ms == 42u64
+
+        InjectorStore.close(move store)
+    }
+}

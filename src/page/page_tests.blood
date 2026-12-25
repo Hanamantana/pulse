@@ -34,3 +34,28 @@ test "remnawave_subpage_v1_config_parsing_and_render" {
         assert resolved == "rabbithole://add/https://sub.example.com/u1?u=alice&c=happ://crypt4/abc"
     }
 }
+
+test "page_template_cache_stat_reload" {
+    provide { std.sys.Host } {
+        let base_dir = "/work/tmp/pulse_page_tpl_test"
+        std.sys.Fs.make_dir_all(base_dir)?
+        let tpl_path = "${base_dir}/custom.html"
+
+        let v1 = "<html><body>{{TITLE}} v1</body></html>"
+        std.sys.Fs.write(tpl_path, std.bytes.of_str(v1))?
+
+        let cache = PageTemplateCache.new()
+        defer PageTemplateCache.close(move cache)
+        assert cache.get("") == ""
+        assert cache.get("${base_dir}/missing.html") == ""
+        assert cache.get(tpl_path) == v1
+        assert cache.get(tpl_path) == v1
+
+        // Update file with different content/size; cache must detect stat change and reload
+        let v2 = "<html><body>{{TITLE}} version two updated</body></html>"
+        std.sys.Fs.write(tpl_path, std.bytes.of_str(v2))?
+        assert cache.get(tpl_path) == v2
+
+        std.sys.Fs.remove(tpl_path) catch { _ => () }
+    }
+}
