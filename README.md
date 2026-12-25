@@ -23,7 +23,7 @@
 - **RWP Shop Integration:** Native support for RWP Shop user metadata in Remnawave:
   - **Device HWID Blocking (`metadata.blocked_hwids`):** Blocked devices are rejected immediately with `403 Forbidden` and evicted from cache before serving.
   - **Trust Levels (`rwp_trust`, `rwp_trust_level`):** Route the same host to different node pools or hide it for untrusted/new users.
-  - **Linked Subscriptions (`linked_subs`):** Combine squad access across linked user accounts.
+  - **Linked Subscriptions (`linked_subs`):** Merge linked user accounts across Xray, Mihomo (including inline `proxy-providers`), sing-box, and Base64 URI clients — configured and hot-reloaded in `injectors.yaml` (disabled by default). See **[Linked Subscriptions](docs/injection.md#linked-subscriptions-linked_subs)**.
 - **Custom Subscription Page:** Zero-dependency SSR HTML page with strict CSP nonces, QR code, Happ TV pairing, and optional hot-reloaded `PAGE_TEMPLATE_FILE`.
 
 ## Install with an AI Agent
@@ -46,7 +46,7 @@ Then:
 
 ## Documentation
 
-- **[Config Injection Guide](docs/injection.md)** — host-anchored injection (`replace_host` / `append`), source types, built-in Xray prober, per-core formatting, and RWP Shop Trust Level routing.
+- **[Config Injection Guide](docs/injection.md)** — host-anchored injection (`replace_host` / `append`), source types, built-in Xray prober, per-core formatting, RWP Shop Trust Level routing, and **`linked_subs`** YAML configuration.
 - **[`deploy/.env.example`](deploy/.env.example)** — example environment configuration.
 - **[`deploy/injectors.yaml.example`](deploy/injectors.yaml.example)** — full annotated injector configuration.
 

@@ -230,3 +230,58 @@ hosts:
 ```
 
 See [`deploy/injectors.yaml.example`](../deploy/injectors.yaml.example) for a complete, ready-to-copy template.
+
+---
+
+## Linked Subscriptions (`linked_subs`)
+
+When `REMNAWAVE_TOKEN` is configured, `pulse` can merge linked user accounts from Remnawave user metadata (`metadata.linked_subs`, e.g. from RWP Shop) into the primary subscription across **Xray JSON**, **Mihomo / Clash YAML**, **sing-box JSON**, and **Base64 URI** clients.
+
+Linked subscription merging is **disabled by default** and configured in `injectors.yaml` (hot-reloaded every 5 seconds; reloading automatically invalidates cached subscriptions):
+
+```yaml
+linked_subs:
+  enabled: true                   # default: false
+  position: end                   # start | upper_middle | middle | end
+  append_traffic_left: false      # append `Traffic-Left` header value from linked sub to node name/remark
+  exclude:                        # skip merge for specific subscription+device ("shortUuid:hwid") or whole subscription ("shortUuid")
+    - "AbCdEf1234567890:0123456789abcdef"
+    - "WholeSubShortUuid"
+
+  xray:
+    hosts: true                   # insert linked Xray configs into the JSON array
+    outbounds: false              # inject linked outbounds into each primary Xray config
+
+  mihomo:
+    enabled: true
+    proxy_groups: true            # insert linked proxy names into matching proxy-groups
+    inline_providers: true        # also inject linked proxies into matching inline proxy-providers' payload
+
+  singbox:
+    enabled: true
+
+  base64:
+    enabled: true
+```
+
+### Options Reference
+
+| Key | Default | Description |
+|---|---|---|
+| `enabled` | `false` | Master switch for linked subscription merging. Overrides legacy `MERGE_LINKED_SUBS` env var whenever `linked_subs:` is present in YAML. |
+| `position` | `end` | Where to insert merged items: `start`, `upper_middle` (~1/3), `middle` (1/2, or after item 1 on single-item lists), or `end`. |
+| `append_traffic_left` | `false` | Reads the `Traffic-Left` response header from each linked subscription (ignoring empty or `0` / unlimited values) and appends it to Xray `remarks`, Mihomo `name`, sing-box `tag`, and Base64 URI `#fragment`. |
+| `exclude` | `[]` | List of `"shortUuid:hwid"` (HWID compared case-insensitively) or `"shortUuid"` entries to skip merging. Quote `"shortUuid:hwid"` strings in YAML. |
+| `xray.hosts` | `true` | Inserts full linked Xray configs into the JSON array (with `remarks` deduplication). |
+| `xray.outbounds` | `false` | Injects linked outbounds into each **primary** Xray config (filtering out `blackhole`/`dns`/`freedom`/`loopback` and placeholder templates). Runs **before** `xray.hosts`, so linked configs never inject into themselves; colliding tags are renamed (`tag-2`, `tag-3`) and `proxySettings.tag` / `streamSettings.sockopt.dialerProxy` references are rewritten automatically. |
+| `mihomo.enabled` | `true` | Enable Mihomo / Clash YAML merging. Colliding names are deduplicated (reserving built-ins, group names, and inline provider names) and `dialer-proxy` references are rewritten. |
+| `mihomo.proxy_groups` | `true` | Insert linked proxy names into `select`/`url-test`/`fallback`/`load-balance` groups that reference primary proxies (fallback: first `select` group). |
+| `mihomo.inline_providers` | `true` | Inject linked proxies into `proxy-providers` with `type: inline` whose `payload` is empty or contains primary proxies (also supports inline-only linked Mihomo configs). |
+| `singbox.enabled` | `true` | Merge non-meta outbounds into sing-box JSON, update `selector`/`urltest` groups, and rewrite `detour` references on rename. |
+| `base64.enabled` | `true` | Merge Base64/plain URI lists and preserve percent-encoded `#fragment` bytes when appending `Traffic-Left`. |
+
+### Interaction with Trust Levels & Anchors
+
+- Hosts that resolve to `drop` for the requesting user are excluded from linked subscriptions before merging (including `xray.outbounds`), so restricted nodes never leak under renamed copies like `Name (2)`.
+- Anchor hosts matched by `replace_host` are not suffixed by `append_traffic_left`, and duplicate anchors already present in the primary subscription are skipped.
+- **Legacy fallback:** If `linked_subs:` is omitted (or empty/`null`) in `injectors.yaml`, `pulse` falls back to `MERGE_LINKED_SUBS` from `.env` (default `false`; when set to `true`, `mihomo.inline_providers` stays `false` to preserve pre-v1.3 behavior).
