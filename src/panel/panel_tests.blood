@@ -36,3 +36,40 @@ test "parse_user_metadata_blocked_hwids" {
         assert !is_hwid_blocked(m.blocked_hwids.view_of(), "")
     }
 }
+
+test "parse_hosts_json_and_find_host_by_tag" {
+    let raw = "{\"response\":[{\"tag\":\"RU-Edge\",\"remark\":\"Russia Edge\",\"tags\":[\"ru\",\"premium\"],\"xrayJsonTemplateUuid\":\"tpl-111\"},{\"remark\":\"InlineHost\",\"xrayJsonTemplate\":\"{\\\"outbounds\\\":[]}\"}]}"
+    let hosts = parse_hosts_json(std.bytes.of_str(raw).view_of()) catch { _ => { assert false; return () } }
+    assert hosts.len() == 2u64
+
+    let (r1, u1, i1) = find_host_by_tag(hosts.view_of(), "ru-edge")
+    assert r1 == "Russia Edge"
+    assert u1 == "tpl-111"
+    assert i1 == ""
+
+    let (r2, u2, _i2) = find_host_by_tag(hosts.view_of(), "PREMIUM")
+    assert r2 == "Russia Edge"
+    assert u2 == "tpl-111"
+
+    let (r3, u3, i3) = find_host_by_tag(hosts.view_of(), "inlinehost")
+    assert r3 == "InlineHost"
+    assert u3 == ""
+    assert i3 == "{\"outbounds\":[]}"
+
+    let (r4, u4, i4) = find_host_by_tag(hosts.view_of(), "missing")
+    assert r4 == ""
+    assert u4 == ""
+    assert i4 == ""
+}
+
+test "parse_subpage_config_templates_wrapped_and_unwrapped" {
+    let wrapped = "{\"response\":{\"config\":{\"brandingSettings\":{\"title\":\"WrappedTitle\"},\"locales\":[\"en\"]}}}"
+    let c1 = parse_subpage_config_templates(std.bytes.of_str(wrapped).view_of())
+    assert c1.title == "WrappedTitle"
+    assert !c1.tv_enabled
+
+    let unwrapped = "{\"brandingSettings\":{\"title\":\"DirectTitle\"},\"hint\":\"happ://add/test\"}"
+    let c2 = parse_subpage_config_templates(std.bytes.of_str(unwrapped).view_of())
+    assert c2.title == "DirectTitle"
+    assert c2.tv_enabled
+}

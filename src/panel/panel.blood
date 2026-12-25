@@ -61,6 +61,14 @@ pub struct HostTemplateInfo {
     pub remark: str,
 }
 
+pub struct CachedHostEntry {
+    pub tag: str,
+    pub remark: str,
+    pub tags: Vec<str>,
+    pub xray_json_template_uuid: str,
+    pub inline_xray_json_template: str,
+}
+
 
 pub struct PanelCache {
     pub cfg: std.sync.Shared<config.Config>,
@@ -68,6 +76,7 @@ pub struct PanelCache {
     pub users: cache.Loading<str, UserDetails, PanelError>,
     pub linked_ids: cache.Loading<str, LinkedIds, PanelError>,
     pub users_by_id: cache.Loading<str, LinkedUserRef, PanelError>,
+    pub hosts: cache.Loading<str, Vec<CachedHostEntry>, PanelError>,
     pub host_templates: cache.Loading<str, HostTemplateInfo, PanelError>,
     pub subpage_configs: cache.Loading<str, ParsedSubpageConfig, PanelError>,
 }
@@ -100,6 +109,21 @@ pub fn PanelCache.new(cfg: config.Config) -> PanelCache fails { PanelError } {
             fail PanelError { message: "failed to init users_by_id cache" }
         }
     }
+    let hosts = cache.Loading.new<str, Vec<CachedHostEntry>, PanelError>(cache.Loading.Config {
+        max_entries: 1u64,
+        policy: cache.Policy.Lru,
+        ttl_ns: 300_000_000_000u64,
+        stale_ns: 900_000_000_000u64,
+        retry_ns: 30_000_000_000u64,
+        refresh_queue: 4u64,
+    }) catch {
+        _ => {
+            users.close(); cache.Loading.release(move users)
+            linked_ids.close(); cache.Loading.release(move linked_ids)
+            users_by_id.close(); cache.Loading.release(move users_by_id)
+            fail PanelError { message: "failed to init hosts cache" }
+        }
+    }
     let host_templates = cache.Loading.new<str, HostTemplateInfo, PanelError>(cache.Loading.Config {
         max_entries: 64u64,
         policy: cache.Policy.Lru,
@@ -112,6 +136,7 @@ pub fn PanelCache.new(cfg: config.Config) -> PanelCache fails { PanelError } {
             users.close(); cache.Loading.release(move users)
             linked_ids.close(); cache.Loading.release(move linked_ids)
             users_by_id.close(); cache.Loading.release(move users_by_id)
+            hosts.close(); cache.Loading.release(move hosts)
             fail PanelError { message: "failed to init host_templates cache" }
         }
     }
@@ -127,6 +152,7 @@ pub fn PanelCache.new(cfg: config.Config) -> PanelCache fails { PanelError } {
             users.close(); cache.Loading.release(move users)
             linked_ids.close(); cache.Loading.release(move linked_ids)
             users_by_id.close(); cache.Loading.release(move users_by_id)
+            hosts.close(); cache.Loading.release(move hosts)
             host_templates.close(); cache.Loading.release(move host_templates)
             fail PanelError { message: "failed to init subpage_configs cache" }
         }
@@ -137,6 +163,7 @@ pub fn PanelCache.new(cfg: config.Config) -> PanelCache fails { PanelError } {
         users: users,
         linked_ids: linked_ids,
         users_by_id: users_by_id,
+        hosts: hosts,
         host_templates: host_templates,
         subpage_configs: subpage_configs,
     }
@@ -146,11 +173,13 @@ pub fn PanelCache.close(move pc: PanelCache) needs { std.sys.Net, std.sys.Poll }
     pc.users.close()
     pc.linked_ids.close()
     pc.users_by_id.close()
+    pc.hosts.close()
     pc.host_templates.close()
     pc.subpage_configs.close()
     cache.Loading.release(move pc.users)
     cache.Loading.release(move pc.linked_ids)
     cache.Loading.release(move pc.users_by_id)
+    cache.Loading.release(move pc.hosts)
     cache.Loading.release(move pc.host_templates)
     cache.Loading.release(move pc.subpage_configs)
     PanelPool.close(move pc.pool)
@@ -450,58 +479,72 @@ pub fn panel_fetch_user_by_id(cfg: config.Config, user_id: i64) -> LinkedUserRef
     }
 }
 
-pub fn panel_fetch_host_template(cfg: config.Config, tag: str) -> HostTemplateInfo needs { http.Client } fails { PanelError } {
-    if tag.is_empty() {
-        return HostTemplateInfo { template: .None, remark: "" }
-    }
-    let raw = panel_auth_get(cfg, "/api/hosts", 4_194_304u64)?
-    let doc = codec.json_parse(raw.view_of()) catch {
+pub fn parse_hosts_json(raw: [u8]) -> Vec<CachedHostEntry> fails { PanelError } {
+    let doc = codec.json_parse(raw) catch {
         e => fail PanelError { message: "bad hosts JSON: ${e.message}" }
     }
     let .Obj(top) = doc else { fail PanelError { message: "hosts response not object" } }
     let .Some(resp_v) = codec.json_obj_get(top.view_of(), "response") else {
-        return HostTemplateInfo { template: .None, remark: "" }
+        return []
     }
-    let .Arr(hosts) = resp_v else { return HostTemplateInfo { template: .None, remark: "" } }
-
-    let matched_tpl_uuid: str = ""
-    let matched_remark: str = ""
-    let inline_tpl_str: str = ""
+    let .Arr(hosts) = resp_v else { return [] }
+    let out: Vec<CachedHostEntry> = []
     for h in hosts {
         if h is .Obj(hf) {
-            let has_tag = false
-            if codec.json_obj_get_str(hf.view_of(), "tag") is .Some(ht) {
-                if netutil.ascii_eq_ignore_case(ht, tag) {
-                    has_tag = true
-                }
-            }
-            if !has_tag {
-                if codec.json_obj_get_str(hf.view_of(), "remark") is .Some(hr) {
-                    if netutil.ascii_eq_ignore_case(hr, tag) {
-                        has_tag = true
+            let h_tag = codec.json_obj_get_str(hf.view_of(), "tag") ?? ""
+            let h_remark = codec.json_obj_get_str(hf.view_of(), "remark") ?? ""
+            let h_tags: Vec<str> = []
+            if codec.json_obj_get(hf.view_of(), "tags") is .Some(.Arr(tarr)) {
+                for titem in tarr {
+                    if titem is .Str(ts) {
+                        h_tags.push(ts.clone())
                     }
                 }
             }
-            if !has_tag {
-                if codec.json_obj_get(hf.view_of(), "tags") is .Some(tv) {
-                    if tv is .Arr(tarr) {
-                        for titem in tarr {
-                            if titem is .Str(ts) && netutil.ascii_eq_ignore_case(ts, tag) {
-                                has_tag = true
-                                break
-                            }
-                        }
-                    }
-                }
-            }
-            if has_tag {
-                matched_remark = codec.json_obj_get_str(hf.view_of(), "remark") ?? ""
-                matched_tpl_uuid = codec.json_obj_get_str(hf.view_of(), "xrayJsonTemplateUuid") ?? ""
-                inline_tpl_str = codec.json_obj_get_str(hf.view_of(), "xrayJsonTemplate") ?? ""
-                break
-            }
+            let h_tpl_uuid = codec.json_obj_get_str(hf.view_of(), "xrayJsonTemplateUuid") ?? ""
+            let h_inline_tpl = codec.json_obj_get_str(hf.view_of(), "xrayJsonTemplate") ?? ""
+            out.push(CachedHostEntry {
+                tag: h_tag,
+                remark: h_remark,
+                tags: h_tags,
+                xray_json_template_uuid: h_tpl_uuid,
+                inline_xray_json_template: h_inline_tpl,
+            })
         }
     }
+    out
+}
+
+pub fn panel_fetch_hosts(cfg: config.Config) -> Vec<CachedHostEntry> needs { http.Client } fails { PanelError } {
+    let raw = panel_auth_get(cfg, "/api/hosts", 4_194_304u64)?
+    parse_hosts_json(raw.view_of())?
+}
+
+pub fn find_host_by_tag(hosts: [CachedHostEntry], tag: str) -> (str, str, str) {
+    for h in hosts {
+        let has_tag = (!h.tag.is_empty() && netutil.ascii_eq_ignore_case(h.tag, tag))
+            || (!h.remark.is_empty() && netutil.ascii_eq_ignore_case(h.remark, tag))
+        if !has_tag {
+            for ts in h.tags {
+                if netutil.ascii_eq_ignore_case(ts, tag) {
+                    has_tag = true
+                    break
+                }
+            }
+        }
+        if has_tag {
+            return (h.remark.clone(), h.xray_json_template_uuid.clone(), h.inline_xray_json_template.clone())
+        }
+    }
+    ("", "", "")
+}
+
+priv fn resolve_host_template(
+    cfg: config.Config,
+    move matched_remark: str,
+    matched_tpl_uuid: str,
+    inline_tpl_str: str,
+) -> HostTemplateInfo needs { http.Client } fails { PanelError } {
     if !inline_tpl_str.is_empty() {
         let parsed = codec.json_parse(std.bytes.of_str(inline_tpl_str).view_of()) catch { _ => codec.JsonVal.Null }
         if parsed is .Obj(_) {
@@ -530,6 +573,15 @@ pub fn panel_fetch_host_template(cfg: config.Config, tag: str) -> HostTemplateIn
         template: tpl_val,
         remark: matched_remark,
     }
+}
+
+pub fn panel_fetch_host_template(cfg: config.Config, tag: str) -> HostTemplateInfo needs { http.Client } fails { PanelError } {
+    if tag.is_empty() {
+        return HostTemplateInfo { template: .None, remark: "" }
+    }
+    let hosts = panel_fetch_hosts(cfg)?
+    let (matched_remark, matched_tpl_uuid, inline_tpl_str) = find_host_by_tag(hosts.view_of(), tag)
+    resolve_host_template(cfg, move matched_remark, matched_tpl_uuid, inline_tpl_str)?
 }
 
 pub fn panel_fetch_sub_info(cfg: config.Config, short_uuid: str) -> Vec<u8> needs { http.Client } fails { PanelError } {
@@ -800,25 +852,62 @@ pub fn PanelCache.get_user_by_id(pc: PanelCache, _cfg: config.Config, user_id: i
     }
 }
 
+priv fn load_cached_hosts(
+    hosts_cache: cache.Loading<str, Vec<CachedHostEntry>, PanelError>,
+    cfg_sh: std.sync.Shared<config.Config>,
+    now_ns: u64,
+) -> std.Result<std.sync.Shared<Vec<CachedHostEntry>>, PanelError> needs { http.Client } {
+    hosts_cache.get("all", now_ns, { _hk =>
+        std.sync.Shared.with(cfg_sh) { c =>
+            let list = panel_fetch_hosts(c) catch {
+                e => return std.Result.Err(e)
+            }
+            std.Result.Ok(list)
+        }
+    }) catch {
+        _ => std.Result.Err(PanelError { message: "hosts cache cancelled" })
+    }
+}
+
+priv fn load_host_template_cached(
+    hosts_cache: cache.Loading<str, Vec<CachedHostEntry>, PanelError>,
+    cfg_sh: std.sync.Shared<config.Config>,
+    tag: str,
+    now_ns: u64,
+) -> std.Result<HostTemplateInfo, PanelError> needs { http.Client } {
+    let hosts_sh = match load_cached_hosts(hosts_cache, cfg_sh, now_ns) {
+        std.Result.Ok(sh) => sh,
+        std.Result.Err(e) => return std.Result.Err(e),
+    }
+    let (matched_remark, matched_tpl_uuid, inline_tpl_str) = std.sync.Shared.with(hosts_sh) { hlist =>
+        find_host_by_tag(hlist.view_of(), tag)
+    }
+    std.sync.Shared.release(move hosts_sh)
+    std.sync.Shared.with(cfg_sh) { c =>
+        let h = resolve_host_template(c, matched_remark.clone(), matched_tpl_uuid, inline_tpl_str) catch {
+            e => return std.Result.Err(e)
+        }
+        std.Result.Ok(h)
+    }
+}
+
 pub fn PanelCache.get_host_template(pc: PanelCache, _cfg: config.Config, tag: str, now_ns: u64) -> HostTemplateInfo needs { http.Client } {
     if tag.is_empty() {
         return HostTemplateInfo { template: .None, remark: "" }
     }
     let cfg_sh = pc.cfg.share()
+    let hosts_cache = pc.hosts.share()
     let t_c = tag.clone()
     let res = pc.host_templates.get(tag.clone(), now_ns, { _k =>
-        std.sync.Shared.with(cfg_sh) { c =>
-            let h = panel_fetch_host_template(c, t_c.clone()) catch {
-                e => return std.Result.Err(e)
-            }
-            std.Result.Ok(h)
-        }
+        load_host_template_cached(hosts_cache, cfg_sh, t_c, now_ns)
     }) catch {
         _ => {
+            cache.Loading.release(move hosts_cache)
             std.sync.Shared.release(move cfg_sh)
             return HostTemplateInfo { template: .None, remark: "" }
         }
     }
+    cache.Loading.release(move hosts_cache)
     std.sync.Shared.release(move cfg_sh)
     match res {
         std.Result.Ok(sh) => {
@@ -830,7 +919,7 @@ pub fn PanelCache.get_host_template(pc: PanelCache, _cfg: config.Config, tag: st
     }
 }
 
-pub fn PanelCache.get_subpage_config(pc: PanelCache, _cfg: config.Config, config_uuid: str, now_ns: u64) -> Option<ParsedSubpageConfig> needs { http.Client } {
+priv fn PanelCache.get_subpage_config_shared(pc: PanelCache, config_uuid: str, now_ns: u64) -> Option<std.sync.Shared<ParsedSubpageConfig>> needs { http.Client } {
     if config_uuid.is_empty() {
         return .None
     }
@@ -851,11 +940,25 @@ pub fn PanelCache.get_subpage_config(pc: PanelCache, _cfg: config.Config, config
     }
     std.sync.Shared.release(move cfg_sh)
     match res {
-        std.Result.Ok(sh) => {
-            let out = std.sync.Shared.with(sh) { c => c.clone() }
-            std.sync.Shared.release(move sh)
-            .Some(out)
-        },
+        std.Result.Ok(sh) => .Some(move sh),
         std.Result.Err(_) => .None,
     }
+}
+
+pub fn PanelCache.get_subpage_config(pc: PanelCache, _cfg: config.Config, config_uuid: str, now_ns: u64) -> Option<ParsedSubpageConfig> needs { http.Client } {
+    let .Some(sh) = pc.get_subpage_config_shared(config_uuid, now_ns) else {
+        return .None
+    }
+    let out = std.sync.Shared.with(sh) { c => c.clone() }
+    std.sync.Shared.release(move sh)
+    .Some(out)
+}
+
+pub fn PanelCache.is_tv_enabled(pc: PanelCache, _cfg: config.Config, config_uuid: str, now_ns: u64) -> bool needs { http.Client } {
+    let .Some(sh) = pc.get_subpage_config_shared(config_uuid, now_ns) else {
+        return false
+    }
+    let enabled = std.sync.Shared.with(sh) { c => c.tv_enabled }
+    std.sync.Shared.release(move sh)
+    enabled
 }
