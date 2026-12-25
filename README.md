@@ -31,16 +31,16 @@
 Paste this prompt into your coding agent (Claude Code, Codex, Cursor, etc.):
 
 ```text
-Deploy pulse v1.2 (https://github.com/Hanamantana/pulse) on this server for my Remnawave Panel.
+Deploy pulse v1.3 (https://github.com/Hanamantana/pulse) on this server for my Remnawave Panel.
 Do not clone the repo — use the prebuilt release artifacts.
 
 First, ask me:
-1. Whether I want to run it via Docker (recommended, image ghcr.io/hanamantana/pulse:1.2) or as a native systemd service (binary from GitHub Release v1.2).
+1. Whether I want to run it via Docker (recommended, image ghcr.io/hanamantana/pulse:1.3) or as a native systemd service (binary from GitHub Release v1.3).
 2. My Remnawave Panel URL, API token, listen address/port, and whether I use injectors or a custom subscription page template.
 
 Then:
-- For Docker: download docker-compose.yml (or deploy/compose.host.yaml) and deploy/.env.example from https://raw.githubusercontent.com/Hanamantana/pulse/v1.2/, configure .env (and injectors.yaml if needed), and run `docker compose up -d`.
-- For systemd: download pulse-linux-amd64 and SHA256SUMS.txt from https://github.com/Hanamantana/pulse/releases/tag/v1.2, verify the checksum, install deploy/pulse.service and .env, and start the service.
+- For Docker: download docker-compose.yml (or deploy/compose.host.yaml) and deploy/.env.example from https://raw.githubusercontent.com/Hanamantana/pulse/v1.3/, configure .env (and injectors.yaml if needed), and run `docker compose up -d`.
+- For systemd: download pulse-linux-amd64 and SHA256SUMS.txt from https://github.com/Hanamantana/pulse/releases/tag/v1.3, verify the checksum, install deploy/pulse.service and .env, and start the service.
 - Verify GET /healthz returns 200.
 ```
 
@@ -60,7 +60,7 @@ Then:
 | `TRUSTED_PROXIES` | `127.0.0.0/8,::1/128` | Comma-separated CIDRs trusted for `X-Real-IP` / `X-Forwarded-For` |
 | `LOG_LEVEL` | `info` | `debug` \| `info` \| `warn` \| `error` |
 | `EXPOSE_JSON` | `true` | Inline-expand `geosite:` / `geoip:` for non-Happ Xray JSON clients |
-| `MERGE_LINKED_SUBS` | `true` | Merge RWP Shop linked subscriptions (`metadata.linked_subs`) into the primary subscription |
+| `MERGE_LINKED_SUBS` | `false` | Legacy fallback to enable `metadata.linked_subs` merge when `linked_subs:` is not set in `injectors.yaml` |
 | `INJECTORS_FILE` | `""` | Path to `injectors.yaml` (hot-reloaded every 5s) |
 | `SUBPAGE_CONFIG_UUID` | `""` | Remnawave Subscription Page v1 config UUID |
 | `PAGE_TEMPLATE_FILE` | `""` | Optional custom HTML template file (`{{PAGE_DATA_JSON}}`, `{{CSP_NONCE}}`, `{{QR_SVG}}`) |
