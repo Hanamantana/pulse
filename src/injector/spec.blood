@@ -828,6 +828,93 @@ pub fn parse_injector_spec_bytes(raw: [u8]) -> InjectorSpec needs { std.sys.Fs }
     finalize_spec(move sources, move hosts)
 }
 
+pub struct FileStatStamp {
+    pub path: str,
+    pub exists: bool,
+    pub modified_ns: i64,
+    pub changed_ns: i64,
+    pub inode: u64,
+    pub len: u64,
+}
+
+pub fn file_stamp_eq(a: FileStatStamp, b: FileStatStamp) -> bool {
+    a.exists == b.exists
+        && a.modified_ns == b.modified_ns
+        && a.changed_ns == b.changed_ns
+        && a.inode == b.inode
+        && a.len == b.len
+}
+
+pub fn stat_file_stamp(path: str) -> FileStatStamp needs { std.sys.Fs } {
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try {
+        std.Result.Ok(std.sys.Fs.stat(path)?)
+    } catch {
+        e => std.Result.Err(e)
+    }
+    match st_res {
+        std.Result.Ok(st) => FileStatStamp {
+            path: path.clone(),
+            exists: true,
+            modified_ns: st.modified.ns,
+            changed_ns: st.changed.ns,
+            inode: st.inode,
+            len: st.len,
+        },
+        std.Result.Err(_) => FileStatStamp {
+            path: path.clone(),
+            exists: false,
+            modified_ns: 0i64,
+            changed_ns: 0i64,
+            inode: 0u64,
+            len: 0u64,
+        },
+    }
+}
+
+priv fn push_unique_path(mut paths: Vec<str>, path: str) {
+    if path.is_empty() {
+        return
+    }
+    for existing in paths {
+        if existing == path {
+            return
+        }
+    }
+    paths.push(path.clone())
+}
+
+/// Collects the primary injectors config file and any local files referenced by the spec
+/// (`subnets_file` and local `uri_feed` `file` paths) for mtime/size stat-guard checks.
+pub fn collect_spec_watched_paths(injectors_file: str, spec: InjectorSpec) -> Vec<str> {
+    let paths: Vec<str> = []
+    push_unique_path(mut paths, injectors_file)
+    for src in spec.sources {
+        push_unique_path(mut paths, src.subnets_file)
+        if (src.kind is SourceKind.UriFeed) && src.url.is_empty() {
+            push_unique_path(mut paths, src.file)
+        }
+    }
+    paths
+}
+
+pub fn stat_watched_paths(paths: [str]) -> Vec<FileStatStamp> needs { std.sys.Fs } {
+    let out: Vec<FileStatStamp> = []
+    for p in paths {
+        out.push(stat_file_stamp(p))
+    }
+    out
+}
+
+pub fn stamps_unchanged(prev: [FileStatStamp]) -> bool needs { std.sys.Fs } {
+    for s in prev {
+        let cur = stat_file_stamp(s.path)
+        if !file_stamp_eq(cur, s) {
+            return false
+        }
+    }
+    true
+}
+
 pub fn load_spec_from_config(cfg: config.Config) -> InjectorSpec needs { std.sys.Fs } fails { InjectorError } {
     if cfg.injectors_file.is_empty() {
         return InjectorSpec.empty()

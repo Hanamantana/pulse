@@ -1,5 +1,90 @@
 namespace page;
 
+priv struct CachedTemplateEntry {
+    pub path: str,
+    pub modified_ns: i64,
+    pub changed_ns: i64,
+    pub inode: u64,
+    pub len: u64,
+    pub content: str,
+    pub valid: bool,
+}
+
+pub struct PageTemplateCache {
+    priv inner: std.sync.Shared<std.sync.Mutex<CachedTemplateEntry>>,
+}
+
+pub fn PageTemplateCache.new() -> PageTemplateCache {
+    PageTemplateCache {
+        inner: std.sync.Shared.new_mutex(CachedTemplateEntry {
+            path: "",
+            modified_ns: 0i64,
+            changed_ns: 0i64,
+            inode: 0u64,
+            len: 0u64,
+            content: "",
+            valid: false,
+        }),
+    }
+}
+
+pub fn PageTemplateCache.share(c: PageTemplateCache) -> PageTemplateCache {
+    PageTemplateCache {
+        inner: c.inner.share(),
+    }
+}
+
+pub fn PageTemplateCache.close(move c: PageTemplateCache) {
+    std.sync.Shared.release_mutex(move c.inner)
+}
+
+/// Returns the cached custom page template string, reloading from disk only when
+/// `(path, mtime, ctime, inode, size)` changes. Returns `""` if the file cannot be read.
+pub fn PageTemplateCache.get(c: PageTemplateCache, path: str) -> str needs { std.sys.Fs } {
+    if path.is_empty() {
+        return ""
+    }
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try {
+        std.Result.Ok(std.sys.Fs.stat(path)?)
+    } catch {
+        e => std.Result.Err(e)
+    }
+    let std.Result.Ok(st) = st_res else {
+        return ""
+    }
+
+    let hit: Option<str> = std.sync.Shared.with_mutex(c.inner) { mut entry =>
+        if entry.valid
+            && entry.path == path
+            && entry.modified_ns == st.modified.ns
+            && entry.changed_ns == st.changed.ns
+            && entry.inode == st.inode
+            && entry.len == st.len
+        {
+            .Some(entry.content.clone())
+        } else {
+            .None
+        }
+    }
+    if hit is .Some(cached) {
+        return cached
+    }
+
+    let text = std.sys.Fs.read_text(path) catch { _ => return "" }
+    std.sync.Shared.with_mutex(c.inner) { mut entry =>
+        entry = CachedTemplateEntry {
+            path: path.clone(),
+            modified_ns: st.modified.ns,
+            changed_ns: st.changed.ns,
+            inode: st.inode,
+            len: st.len,
+            content: text.clone(),
+            valid: true,
+        }
+    }
+    text
+}
+
 pub struct SubPageContext {
     pub title: str,
     pub meta_title: str,
@@ -505,6 +590,7 @@ pub fn render_default_sub_page(ctx: SubPageContext, nonce: str) -> str {
 pub fn render_subscription_page(
     cfg: config.Config,
     pcache: panel.PanelCache,
+    tpl_cache: PageTemplateCache,
     short_uuid: str,
     host_header: str,
     now_ns: u64,
@@ -629,7 +715,7 @@ pub fn render_subscription_page(
 
     let nonce = generate_csp_nonce()
     let html: str = if !cfg.page_template_file.is_empty() {
-        let custom = std.sys.Fs.read_text(cfg.page_template_file) catch { _ => "" }
+        let custom = tpl_cache.get(cfg.page_template_file)
         if !custom.is_empty() {
             render_custom_template(custom, ctx, nonce)
         } else {
