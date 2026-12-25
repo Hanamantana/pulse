@@ -11,8 +11,22 @@ pub fn secure_map_new<V>() -> std.SecureMap<str, V> needs { std.sys.Random } {
 
 pub fn ascii_lower(s: str) -> str {
     let raw = std.bytes.of_str(s)
-    let b = std.bytes.Bytes.with_capacity(raw.len())
+    let first_upper: Option<u64> = .None
     for i in 0u64..raw.len() {
+        let c = raw[i]
+        if c >= 'A' && c <= 'Z' {
+            first_upper = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = first_upper else {
+        return s.clone()
+    }
+    let b = std.bytes.Bytes.with_capacity(raw.len())
+    if idx > 0u64 {
+        b.push_bytes(raw.view_of()[0u64..idx])
+    }
+    for i in idx..raw.len() {
         let c = raw[i]
         if c >= 'A' && c <= 'Z' {
             b.push_byte(c + 32u8)
