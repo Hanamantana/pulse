@@ -18,7 +18,7 @@ priv fn push_prom_label_val(mut out: std.bytes.Bytes, s: str) {
 }
 
 /// Formats built-in prober status in Prometheus text exposition format (0.0.4).
-pub fn render_prometheus_metrics(results: [injector.ProbeSourceResult]) -> str {
+pub fn render_prometheus_metrics(results: [injector.ProbeSourceMetrics]) -> str {
     let out = std.bytes.Bytes.with_capacity(2048u64)
 
     out.push_str("# HELP pulse_prober_source_total Total nodes discovered in a builtin-checked source.\n")
@@ -160,7 +160,7 @@ priv fn handle_metrics_conn(
 
     let resp = std.bytes.Bytes.with_capacity(1024u64)
     if is_metrics {
-        let snap = std.sync.Shared.with_mutex(probe_results) { mut list => list.clone() }
+        let snap = injector.snapshot_probe_metrics_from(probe_results)
         let body = render_prometheus_metrics(snap.view_of())
         resp.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: ")
         resp.push_u64(body.len())
@@ -204,7 +204,7 @@ pub fn run_metrics_server(
         std.Result.Err(e) => {
             let err_s = "$e"
             std.sys.Stdio.eprintln("{\"level\":\"error\",\"event\":\"metrics_listen_error\",\"addr\":${std.json.encode(listen_raw)},\"detail\":${std.json.encode(err_s)}}")
-            std.sync.Shared.release_mutex(move probe_results)
+            injector.release_probe_results_handle(move probe_results)
             std.sync.Shared.release(move stop_sh)
             return
         },
@@ -240,7 +240,7 @@ pub fn run_metrics_server(
                 }
             }
             std.sys.Net.close_quiet(move listener)
-            std.sync.Shared.release_mutex(move probe_results)
+            injector.release_probe_results_handle(move probe_results)
             std.sync.Shared.release(move stop_sh)
         },
     }

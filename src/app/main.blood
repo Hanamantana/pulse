@@ -17,6 +17,7 @@ priv fn release_pulse_state(move state: std.sync.Shared<PulseState>) needs { std
         georoute.GeoStore.close(move st.gstore)
         subscription.SubCache.close(move st.scache)
         TvLimiter.close(move st.tv_limiter)
+        page.PageTemplateCache.close(move st.tpl_cache)
     }
 }
 
@@ -104,6 +105,7 @@ pub fn main() -> u8 {
                 gstore: gstore,
                 scache: scache,
                 tv_limiter: tv_limiter,
+                tpl_cache: page.PageTemplateCache.new(),
             })
 
             let max_w = http.WorkerPool.max_workers()
@@ -117,7 +119,7 @@ pub fn main() -> u8 {
                 _ => {
                     log_json_err("worker_pool_error", "failed to start worker pool")
                     injector.InjectorStore.release(move istore_for_prober)
-                    std.sync.Shared.release_mutex(move probe_results_for_metrics)
+                    injector.release_probe_results_handle(move probe_results_for_metrics)
                     release_pulse_state(move state)
                     return 1u8
                 }
@@ -133,7 +135,7 @@ pub fn main() -> u8 {
                     idle_ms: 30_000u64,
                     write_ms: 30_000u64,
                 },
-                tick_ms: .Some(100u64),
+                tick_ms: .Some(500u64),
                 drain_ms: 5_000u64,
             }
 
@@ -141,7 +143,7 @@ pub fn main() -> u8 {
                 e => {
                     log_json_err("signals_error", "$e")
                     injector.InjectorStore.release(move istore_for_prober)
-                    std.sync.Shared.release_mutex(move probe_results_for_metrics)
+                    injector.release_probe_results_handle(move probe_results_for_metrics)
                     release_pulse_state(move state)
                     return 1u8
                 }
@@ -193,7 +195,7 @@ pub fn main() -> u8 {
             }
             std.sys.Signals.close(move sig_watcher) catch { _ => () }
             injector.InjectorStore.release(move istore_for_prober)
-            std.sync.Shared.release_mutex(move probe_results_for_metrics)
+            injector.release_probe_results_handle(move probe_results_for_metrics)
             std.sync.Shared.release_with(move stop_flag) { move sf =>
                 std.sync.WaitFlag.close(move sf)
             }

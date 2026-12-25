@@ -15,6 +15,10 @@ permissions:
   contents: write
   packages: write
 
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
 jobs:
   release:
     runs-on: ubuntu-latest
@@ -77,13 +81,17 @@ jobs:
             org.opencontainers.image.licenses=MIT
           cache-from: type=gha
 
-      - name: Extract Linux amd64 binary
+      - name: Export Linux amd64 binary
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: binary
+          platforms: linux/amd64
+          outputs: type=local,dest=dist
+          cache-from: type=gha
+
+      - name: Checksum Linux amd64 binary
         run: |
-          mkdir -p dist
-          docker pull "${{ steps.ver.outputs.image }}:${{ steps.ver.outputs.version }}-slim"
-          cid=$(docker create "${{ steps.ver.outputs.image }}:${{ steps.ver.outputs.version }}-slim")
-          docker cp "${cid}:/app/pulse" dist/pulse-linux-amd64
-          docker rm "${cid}"
           chmod +x dist/pulse-linux-amd64
           (cd dist && sha256sum pulse-linux-amd64 > SHA256SUMS.txt)
           ls -lh dist/

@@ -15,7 +15,7 @@ pub struct ProbeNodeStat {
 pub struct ProbeSourceResult {
     pub source_name: str,
     pub cache_key: str,
-    pub payload: SourcePayload,
+    pub payload: std.sync.Shared<SourcePayload>,
     pub nodes_total: u64,
     pub nodes_up: u64,
     pub min_ms: u64,
@@ -24,29 +24,70 @@ pub struct ProbeSourceResult {
     pub updated_ns: u64,
 }
 
+pub struct ProbeSourceMetrics {
+    pub source_name: str,
+    pub nodes_total: u64,
+    pub nodes_up: u64,
+    pub min_ms: u64,
+    pub p50_ms: u64,
+    pub stats: Vec<ProbeNodeStat>,
+    pub updated_ns: u64,
+}
+
+pub fn ProbeSourceResult.release(move res: ProbeSourceResult) {
+    std.sync.Shared.release(move res.payload)
+}
+
+priv fn release_probe_results_vec(move list: Vec<ProbeSourceResult>) {
+    for item in move list {
+        ProbeSourceResult.release(move item)
+    }
+}
+
+pub fn release_probe_results_handle(move h: std.sync.Shared<std.sync.Mutex<Vec<ProbeSourceResult>>>) {
+    std.sync.Shared.release_mutex_with(move h) { move list =>
+        release_probe_results_vec(move list)
+    }
+}
+
+priv const SPEC_RELOAD_INTERVAL_NS: u64 = 5_000_000_000u64
+
+priv struct CachedSpecState {
+    pub spec: std.sync.Shared<InjectorSpec>,
+    pub stamps: Vec<FileStatStamp>,
+    pub last_checked_ns: u64,
+    pub reloading: bool,
+}
+
 pub struct InjectorStore {
     pub cfg: std.sync.Shared<config.Config>,
     pub has_file: bool,
     pub initial_spec: std.sync.Shared<InjectorSpec>,
-    pub spec_cache: cache.Loading<str, InjectorSpec, InjectorError>,
+    priv spec_state: std.sync.Shared<std.sync.Mutex<CachedSpecState>>,
     pub sources: cache.Loading<str, CachedSource, InjectorError>,
     pub checkers: cache.Loading<str, CheckerSnapshot, CheckerError>,
     pub probe_results: std.sync.Shared<std.sync.Mutex<Vec<ProbeSourceResult>>>,
+    pub tls_roots: std.sync.Shared<std.sync.Mutex<Option<tls.TrustStore>>>,
 }
 
 pub fn InjectorStore.new(cfg: config.Config) -> InjectorStore needs { std.sys.Fs } fails { InjectorError } {
-    let initial = load_spec_from_config(cfg)?
-
-    let spec_cfg = cache.Loading.Config {
-        max_entries: 2u64,
-        policy: cache.Policy.Lru,
-        ttl_ns: 5_000_000_000u64,
-        stale_ns: 86_400_000_000_000u64,
-        retry_ns: 5_000_000_000u64,
-        refresh_queue: 4u64,
+    let pre_primary: Option<FileStatStamp> = if !cfg.injectors_file.is_empty() {
+        .Some(stat_file_stamp(cfg.injectors_file))
+    } else {
+        .None
     }
-    let spec_cache = cache.Loading.new<str, InjectorSpec, InjectorError>(spec_cfg) catch {
-        _ => fail InjectorError { message: "failed to init injector spec cache" }
+    let initial = load_spec_from_config(cfg)?
+    let watched = collect_spec_watched_paths(cfg.injectors_file, initial)
+    let post_stamps = stat_watched_paths(watched.view_of())
+    let initial_stamps: Vec<FileStatStamp> = match pre_primary {
+        .Some(pre) => {
+            if post_stamps.len() > 0u64 && !file_stamp_eq(pre, post_stamps[0u64]) {
+                []
+            } else {
+                post_stamps
+            }
+        },
+        .None => post_stamps,
     }
 
     let min_refresh_secs: u64 = 3600u64
@@ -64,11 +105,7 @@ pub fn InjectorStore.new(cfg: config.Config) -> InjectorStore needs { std.sys.Fs
         refresh_queue: 16u64,
     }
     let sources = cache.Loading.new<str, CachedSource, InjectorError>(src_cfg) catch {
-        _ => {
-            spec_cache.close()
-            cache.Loading.release(move spec_cache)
-            fail InjectorError { message: "failed to init injector sources cache" }
-        }
+        _ => fail InjectorError { message: "failed to init injector sources cache" }
     }
 
     let chk_cfg = cache.Loading.Config {
@@ -82,20 +119,28 @@ pub fn InjectorStore.new(cfg: config.Config) -> InjectorStore needs { std.sys.Fs
     let checkers = cache.Loading.new<str, CheckerSnapshot, CheckerError>(chk_cfg) catch {
         _ => {
             sources.close(); cache.Loading.release(move sources)
-            spec_cache.close(); cache.Loading.release(move spec_cache)
             fail InjectorError { message: "failed to init injector checker cache" }
         }
     }
 
+    let init_sh = std.sync.Shared.new(initial)
+    let spec_state = std.sync.Shared.new_mutex(CachedSpecState {
+        spec: init_sh.share(),
+        stamps: initial_stamps,
+        last_checked_ns: 0u64,
+        reloading: false,
+    })
     let empty_probes: Vec<ProbeSourceResult> = []
+    let empty_roots: Option<tls.TrustStore> = .None
     InjectorStore {
         cfg: std.sync.Shared.new(cfg.clone()),
         has_file: !cfg.injectors_file.is_empty(),
-        initial_spec: std.sync.Shared.new(initial),
-        spec_cache: spec_cache,
+        initial_spec: init_sh,
+        spec_state: spec_state,
         sources: sources,
         checkers: checkers,
         probe_results: std.sync.Shared.new_mutex(move empty_probes),
+        tls_roots: std.sync.Shared.new_mutex(move empty_roots),
     }
 }
 
@@ -104,38 +149,66 @@ pub fn InjectorStore.share(store: InjectorStore) -> InjectorStore {
         cfg: store.cfg.share(),
         has_file: store.has_file,
         initial_spec: store.initial_spec.share(),
-        spec_cache: store.spec_cache.share(),
+        spec_state: store.spec_state.share(),
         sources: store.sources.share(),
         checkers: store.checkers.share(),
         probe_results: store.probe_results.share(),
+        tls_roots: store.tls_roots.share(),
     }
 }
 
 pub fn InjectorStore.release(move store: InjectorStore) {
-    cache.Loading.release(move store.spec_cache)
+    std.sync.Shared.release_mutex_with(move store.spec_state) { move st =>
+        std.sync.Shared.release(move st.spec)
+    }
     cache.Loading.release(move store.sources)
     cache.Loading.release(move store.checkers)
-    std.sync.Shared.release_mutex(move store.probe_results)
+    release_probe_results_handle(move store.probe_results)
+    std.sync.Shared.release_mutex(move store.tls_roots)
     std.sync.Shared.release(move store.initial_spec)
     std.sync.Shared.release(move store.cfg)
 }
 
 pub fn InjectorStore.close(move store: InjectorStore) {
-    store.spec_cache.close()
     store.sources.close()
     store.checkers.close()
-    cache.Loading.release(move store.spec_cache)
+    std.sync.Shared.release_mutex_with(move store.spec_state) { move st =>
+        std.sync.Shared.release(move st.spec)
+    }
     cache.Loading.release(move store.sources)
     cache.Loading.release(move store.checkers)
-    std.sync.Shared.release_mutex(move store.probe_results)
+    release_probe_results_handle(move store.probe_results)
+    std.sync.Shared.release_mutex(move store.tls_roots)
     std.sync.Shared.release(move store.initial_spec)
     std.sync.Shared.release(move store.cfg)
+}
+
+/// Lazily loads and caches the system TLS TrustStore for reuse across proxied HTTPS fetches and probes.
+pub fn InjectorStore.get_tls_roots(store: InjectorStore) -> Option<tls.TrustStore> needs { std.sys.TlsRoots } {
+    let cached = std.sync.Shared.with_mutex(store.tls_roots) { mut opt => opt.clone() }
+    if cached is .Some(_) {
+        return cached
+    }
+    let loaded: Option<tls.TrustStore> = try {
+        .Some(tls.TrustStore.system()?)
+    } catch {
+        _ => .None
+    }
+    if loaded is .Some(r) {
+        std.sync.Shared.with_mutex(store.tls_roots) { mut opt =>
+            if opt is .None {
+                opt = .Some(r.clone())
+            }
+        }
+        return .Some(r)
+    }
+    .None
 }
 
 /// Atomically publishes a pre-filtered, RTT-sorted SourcePayload and metrics snapshot
 /// produced by the background prober for one source.
 pub fn InjectorStore.set_probe_result(store: InjectorStore, move res: ProbeSourceResult) {
-    std.sync.Shared.with_mutex(store.probe_results) { mut list =>
+    let replaced: Option<ProbeSourceResult> = std.sync.Shared.with_mutex(store.probe_results) { mut list =>
         let found_idx: Option<u64> = .None
         for i in 0u64..list.len() {
             if list[i].source_name == res.source_name {
@@ -144,17 +217,24 @@ pub fn InjectorStore.set_probe_result(store: InjectorStore, move res: ProbeSourc
             }
         }
         if found_idx is .Some(idx) {
-            list[idx] = move res
+            let old = std.mem.replace(mut list[idx], move res)
+            .Some(old)
         } else {
             list.push(move res)
+            .None
         }
+    }
+    match move replaced {
+        .Some(old) => ProbeSourceResult.release(move old),
+        .None => (),
     }
 }
 
 /// Removes probe results for sources no longer present in the hot-reloaded spec.
+/// Short-circuits without cloning or allocating when all entries are still active.
 pub fn InjectorStore.prune_probe_results(store: InjectorStore, active_names: [str]) {
-    std.sync.Shared.with_mutex(store.probe_results) { mut list =>
-        let kept: Vec<ProbeSourceResult> = []
+    let dropped: Vec<ProbeSourceResult> = std.sync.Shared.with_mutex(store.probe_results) { mut list =>
+        let needs_prune = false
         for item in list {
             let keep = false
             for nm in active_names {
@@ -163,19 +243,62 @@ pub fn InjectorStore.prune_probe_results(store: InjectorStore, active_names: [st
                     break
                 }
             }
-            if keep {
-                kept.push(item.clone())
+            if !keep {
+                needs_prune = true
+                break
             }
         }
-        list = kept
+        if !needs_prune {
+            return []
+        }
+        let empty: Vec<ProbeSourceResult> = []
+        let old_list = std.mem.replace(mut list, move empty)
+        let kept: Vec<ProbeSourceResult> = []
+        let to_drop: Vec<ProbeSourceResult> = []
+        for item in move old_list {
+            let keep = false
+            for nm in active_names {
+                if nm == item.source_name {
+                    keep = true
+                    break
+                }
+            }
+            if keep {
+                kept.push(move item)
+            } else {
+                to_drop.push(move item)
+            }
+        }
+        let empty2 = std.mem.replace(mut list, move kept)
+        release_probe_results_vec(move empty2)
+        to_drop
+    }
+    release_probe_results_vec(move dropped)
+}
+
+/// Returns a lightweight metrics-only snapshot of all probe results without cloning payloads.
+pub fn snapshot_probe_metrics_from(
+    probe_results: std.sync.Shared<std.sync.Mutex<Vec<ProbeSourceResult>>>,
+) -> Vec<ProbeSourceMetrics> {
+    std.sync.Shared.with_mutex(probe_results) { mut list =>
+        let out: Vec<ProbeSourceMetrics> = []
+        for item in list {
+            out.push(ProbeSourceMetrics {
+                source_name: item.source_name.clone(),
+                nodes_total: item.nodes_total,
+                nodes_up: item.nodes_up,
+                min_ms: item.min_ms,
+                p50_ms: item.p50_ms,
+                stats: item.stats.clone(),
+                updated_ns: item.updated_ns,
+            })
+        }
+        out
     }
 }
 
-/// Returns a cloned snapshot of all probe results (used by Prometheus /metrics).
-pub fn InjectorStore.snapshot_probe_results(store: InjectorStore) -> Vec<ProbeSourceResult> {
-    std.sync.Shared.with_mutex(store.probe_results) { mut list =>
-        list.clone()
-    }
+pub fn InjectorStore.snapshot_probe_metrics(store: InjectorStore) -> Vec<ProbeSourceMetrics> {
+    snapshot_probe_metrics_from(store.probe_results)
 }
 
 /// Filters and reorders a SourcePayload by winning node indices (preserving aligned
@@ -219,36 +342,108 @@ pub fn filter_reorder_payload(raw: SourcePayload, keep_indices: [u64]) -> Source
     }
 }
 
-/// Returns the active InjectorSpec (hot-reloaded every 5s when INJECTORS_FILE is set;
-/// serves stale spec automatically if the file has a syntax error during editing).
+priv fn stamps_consistent_with_pre(pre_stamps: [FileStatStamp], post_stamps: [FileStatStamp]) -> bool {
+    for post in post_stamps {
+        for pre in pre_stamps {
+            if pre.path == post.path {
+                if !file_stamp_eq(pre, post) {
+                    return false
+                }
+                break
+            }
+        }
+    }
+    true
+}
+
+/// Returns the active InjectorSpec (stat-guarded 5s hot-reload when INJECTORS_FILE is set;
+/// skips disk read and YAML parsing when injectors_file and referenced local files are unchanged,
+/// single-flights concurrent reloads, and serves stale spec automatically if the file has a syntax error during editing).
 pub fn InjectorStore.get_spec_shared(store: InjectorStore, now_ns: u64) -> std.sync.Shared<InjectorSpec> needs { std.sys.Fs } {
     if !store.has_file {
         return store.initial_spec.share()
     }
-    let cfg_sh = store.cfg.share()
-    let res = store.spec_cache.get("spec", now_ns, { _k =>
-        std.sync.Shared.with(cfg_sh) { c =>
-            let loaded = load_spec_from_config(c) catch {
-                e => return std.Result.Err(e)
+
+    let (fast_sh, prev_stamps): (Option<std.sync.Shared<InjectorSpec>>, Vec<FileStatStamp>) =
+        std.sync.Shared.with_mutex(store.spec_state) { mut st =>
+            if st.reloading || (st.last_checked_ns > 0u64 && now_ns < st.last_checked_ns + SPEC_RELOAD_INTERVAL_NS) {
+                (.Some(st.spec.share()), [])
+            } else {
+                st.reloading = true
+                (.None, st.stamps.clone())
             }
-            std.Result.Ok(loaded)
         }
-    }) catch {
-        _ => {
-            std.sync.Shared.release(move cfg_sh)
-            return store.initial_spec.share()
+    match move fast_sh {
+        .Some(sh) => return sh,
+        .None => (),
+    }
+
+    if prev_stamps.len() > 0u64 && stamps_unchanged(prev_stamps.view_of()) {
+        return std.sync.Shared.with_mutex(store.spec_state) { mut st =>
+            st.last_checked_ns = now_ns
+            st.reloading = false
+            st.spec.share()
         }
     }
-    std.sync.Shared.release(move cfg_sh)
-    match res {
-        std.Result.Ok(sh) => sh,
-        std.Result.Err(_) => store.initial_spec.share(),
+
+    let loaded_res: Result<(InjectorSpec, Vec<FileStatStamp>, bool), InjectorError> = std.sync.Shared.with(store.cfg) { c =>
+        let pre_paths: Vec<str> = []
+        if !c.injectors_file.is_empty() {
+            pre_paths.push(c.injectors_file.clone())
+        }
+        for ps in prev_stamps {
+            let seen = false
+            for p in pre_paths {
+                if p == ps.path {
+                    seen = true
+                    break
+                }
+            }
+            if !seen {
+                pre_paths.push(ps.path.clone())
+            }
+        }
+        let pre_stamps = stat_watched_paths(pre_paths.view_of())
+        let loaded = load_spec_from_config(c) catch {
+            e => return std.Result.Err(e)
+        }
+        let watched = collect_spec_watched_paths(c.injectors_file, loaded)
+        let post_stamps = stat_watched_paths(watched.view_of())
+        let clean = stamps_consistent_with_pre(pre_stamps.view_of(), post_stamps.view_of())
+        std.Result.Ok((loaded, post_stamps, clean))
+    }
+
+    match loaded_res {
+        std.Result.Ok((loaded, new_stamps, clean)) => {
+            let new_sh = std.sync.Shared.new(loaded)
+            let ret_sh = new_sh.share()
+            let old_sh = std.sync.Shared.with_mutex(store.spec_state) { mut st =>
+                if clean {
+                    st.stamps = new_stamps
+                    st.last_checked_ns = now_ns
+                } else {
+                    st.stamps = []
+                    st.last_checked_ns = 0u64
+                }
+                st.reloading = false
+                std.mem.replace(mut st.spec, move new_sh)
+            }
+            std.sync.Shared.release(move old_sh)
+            ret_sh
+        },
+        std.Result.Err(_) => {
+            std.sync.Shared.with_mutex(store.spec_state) { mut st =>
+                st.last_checked_ns = now_ns
+                st.reloading = false
+                st.spec.share()
+            }
+        },
     }
 }
 
-priv fn fetch_http_body(url: str, proxy_url: str, max_bytes: u64) -> Vec<u8> needs { http.Client, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { InjectorError } {
+priv fn fetch_http_body(url: str, proxy_url: str, max_bytes: u64, cached_roots: Option<tls.TrustStore>) -> Vec<u8> needs { http.Client, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { InjectorError } {
     if !proxy_url.is_empty() {
-        let (st, b) = netutil.proxy_http_get(proxy_url, url, 20_000u64, max_bytes) catch {
+        let (st, b) = netutil.proxy_http_get_with_roots(proxy_url, url, 20_000u64, max_bytes, cached_roots) catch {
             e => fail InjectorError { message: "proxy fetch failed: ${e.message}" }
         }
         if st != 200u16 {
@@ -268,10 +463,10 @@ priv fn fetch_http_body(url: str, proxy_url: str, max_bytes: u64) -> Vec<u8> nee
     resp.body
 }
 
-priv fn fetch_source_once(src: SourceSpec) -> CachedSource needs { http.Client, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { InjectorError } {
+priv fn fetch_source_once(src: SourceSpec, cached_roots: Option<tls.TrustStore>) -> CachedSource needs { http.Client, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { InjectorError } {
     match src.kind {
         .UriFeed => {
-            let body = fetch_http_body(src.url, src.proxy_url, config.MAX_FEED_BODY)?
+            let body = fetch_http_body(src.url, src.proxy_url, config.MAX_FEED_BODY, cached_roots)?
             let text = std.text.from_utf8_slice(body.view_of()) catch {
                 std.Malformed { .. } => fail InjectorError { message: "source '${src.name}': invalid UTF-8" }
             }
@@ -283,12 +478,12 @@ priv fn fetch_source_once(src: SourceSpec) -> CachedSource needs { http.Client, 
                 src.max_nodes,
             )
             let payload = nodes_to_payload(nodes.view_of())
-            let keep_nodes = !(src.checker_mode is .None)
+            let keep_nodes = src.checker_mode is .External
             let kept_nodes: Vec<ParsedNode> = if keep_nodes { nodes } else { [] }
             CachedSource { payload: payload, nodes: kept_nodes }
         },
         .SubUrl => {
-            let body = fetch_http_body(src.url, src.proxy_url, config.MAX_FEED_BODY)?
+            let body = fetch_http_body(src.url, src.proxy_url, config.MAX_FEED_BODY, cached_roots)?
             let payload = parse_sub_body_to_payload(body.view_of(), src.tag_prefix, src.max_nodes)
             CachedSource { payload: payload, nodes: [] }
         },
@@ -303,6 +498,67 @@ priv fn fetch_source_once(src: SourceSpec) -> CachedSource needs { http.Client, 
     }
 }
 
+priv fn fnv1a_mix_str(h: u64, s: str) -> u64 {
+    let bs = std.bytes.of_str(s)
+    std.hash.fnv1a_from(h, bs.view_of())
+}
+
+/// Computes a fast 64-bit fingerprint of a SourcePayload's Xray outbounds without cloning or JSON parsing.
+pub fn fingerprint_source_payload(payload: SourcePayload) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    let n = payload.xray_outbounds.len()
+    h = fnv1a_mix_str(h, "${n}:")
+    for ob in payload.xray_outbounds {
+        match ob {
+            .Raw(s) => {
+                h = fnv1a_mix_str(h, s)
+            },
+            .Str(s) => {
+                h = fnv1a_mix_str(h, s)
+            },
+            other => {
+                let s = codec.json_stringify_str(other)
+                h = fnv1a_mix_str(h, s)
+            },
+        }
+        h = fnv1a_mix_str(h, "\n")
+    }
+    if h == 0u64 { 1u64 } else { h }
+}
+
+/// Returns a 64-bit fingerprint of the raw (un-probed) source payload without cloning CachedSource.
+pub fn InjectorStore.fingerprint_raw_source(
+    store: InjectorStore,
+    src: SourceSpec,
+    now_ns: u64,
+) -> Option<u64> needs { http.Client, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    if src.static_payload is .Some(sp) {
+        return .Some(fingerprint_source_payload(sp))
+    }
+    let src_copy = src.clone()
+    let roots_opt: Option<tls.TrustStore> = if !src.proxy_url.is_empty() && netutil.contains_ascii_ci(src.url, "https://") {
+        store.get_tls_roots()
+    } else {
+        .None
+    }
+    let res = store.sources.get(src.cache_key.clone(), now_ns, { _k =>
+        let cs = fetch_source_once(src_copy.clone(), roots_opt) catch {
+            e => return std.Result.Err(e)
+        }
+        std.Result.Ok(cs)
+    }) catch {
+        _ => return .None
+    }
+    match res {
+        std.Result.Ok(sh) => {
+            let fp = std.sync.Shared.with(sh) { cs => fingerprint_source_payload(cs.payload) }
+            std.sync.Shared.release(move sh)
+            .Some(fp)
+        },
+        std.Result.Err(_) => .None,
+    }
+}
+
 /// Returns the raw (un-probed) CachedSource for the background prober.
 pub fn InjectorStore.get_raw_source(
     store: InjectorStore,
@@ -313,8 +569,13 @@ pub fn InjectorStore.get_raw_source(
         return .Some(CachedSource { payload: sp.clone(), nodes: [] })
     }
     let src_copy = src.clone()
+    let roots_opt: Option<tls.TrustStore> = if !src.proxy_url.is_empty() && netutil.contains_ascii_ci(src.url, "https://") {
+        store.get_tls_roots()
+    } else {
+        .None
+    }
     let res = store.sources.get(src.cache_key.clone(), now_ns, { _k =>
-        let cs = fetch_source_once(src_copy.clone()) catch {
+        let cs = fetch_source_once(src_copy.clone(), roots_opt) catch {
             e => return std.Result.Err(e)
         }
         std.Result.Ok(cs)
@@ -331,24 +592,35 @@ pub fn InjectorStore.get_raw_source(
     }
 }
 
+/// Returns an O(1) Shared handle to the probed payload for a Builtin-checked source if available.
+pub fn InjectorStore.get_probed_payload_shared(
+    store: InjectorStore,
+    source_name: str,
+    cache_key: str,
+) -> Option<std.sync.Shared<SourcePayload>> {
+    std.sync.Shared.with_mutex(store.probe_results) { mut list =>
+        for item in list {
+            if item.source_name == source_name && item.cache_key == cache_key {
+                return .Some(item.payload.share())
+            }
+        }
+        .None
+    }
+}
+
 pub fn InjectorStore.get_payload(
     store: InjectorStore,
     src: SourceSpec,
     now_ns: u64,
 ) -> Option<SourcePayload> needs { http.Client, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     if src.checker_mode is .Builtin {
-        let probed: Option<SourcePayload> = std.sync.Shared.with_mutex(store.probe_results) { mut list =>
-            let found: Option<SourcePayload> = .None
-            for item in list {
-                if item.source_name == src.name && item.cache_key == src.cache_key {
-                    found = .Some(item.payload.clone())
-                    break
-                }
-            }
-            found
-        }
-        if probed is .Some(p) {
-            return .Some(p)
+        match store.get_probed_payload_shared(src.name, src.cache_key) {
+            .Some(sh) => {
+                let p = std.sync.Shared.with(sh) { sp => sp.clone() }
+                std.sync.Shared.release(move sh)
+                return .Some(p)
+            },
+            .None => (),
         }
         if !src.builtin_check.fail_open {
             return .Some(SourcePayload.empty())
@@ -359,8 +631,13 @@ pub fn InjectorStore.get_payload(
         return .Some(sp.clone())
     }
     let src_copy = src.clone()
+    let roots_opt: Option<tls.TrustStore> = if !src.proxy_url.is_empty() && netutil.contains_ascii_ci(src.url, "https://") {
+        store.get_tls_roots()
+    } else {
+        .None
+    }
     let res = store.sources.get(src.cache_key.clone(), now_ns, { _k =>
-        let cs = fetch_source_once(src_copy.clone()) catch {
+        let cs = fetch_source_once(src_copy.clone(), roots_opt) catch {
             e => return std.Result.Err(e)
         }
         std.Result.Ok(cs)

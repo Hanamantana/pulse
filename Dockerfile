@@ -22,13 +22,19 @@ COPY package.blood package.lock ./
 RUN blood pkg fetch
 
 COPY src ./src
-COPY templates ./templates
 
 # BLOOD_CPU=generic keeps the binary portable across older x86-64 hosts.
-RUN BLOOD_CPU=generic blood build --release --opt 3 --lto thin -o /out/pulse
+RUN --mount=type=cache,id=pulse-blood-cache,target=/src/.blood \
+    BLOOD_CPU=generic blood build --release --opt 3 --lto thin -o /out/pulse
 
+COPY templates ./templates
 RUN find templates -type d -exec chmod 0755 {} + \
  && find templates -type f -exec chmod 0644 {} +
+
+# Minimal export stage for extracting the compiled binary in CI without pulling a runtime image.
+FROM scratch AS binary
+
+COPY --from=builder /out/pulse /pulse-linux-amd64
 
 # Fetches Xray binary for the built-in prober (only built for the `full` target).
 # Override XRAY_DOWNLOAD_URL to bundle a custom Xray-compatible core or fork.

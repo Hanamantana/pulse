@@ -1,9 +1,15 @@
 .git
 .gitignore
+.github/
 .blood
 .env
 .env.*
 pulse
 *.log
 README.md
+AGENTS.md
+LICENSE
+docker-compose.yml
+assets/
 deploy/
+docs/

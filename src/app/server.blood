@@ -13,6 +13,7 @@ pub struct PulseState {
     pub gstore: georoute.GeoStore,
     pub scache: subscription.SubCache,
     pub tv_limiter: TvLimiter,
+    pub tpl_cache: page.PageTemplateCache,
 }
 
 priv fn extract_hwid_headers(req: http.Request) -> Vec<(str, str)> {
@@ -56,14 +57,6 @@ pub fn handle_pulse_request(
     body: http.CompletedBody,
 ) -> http.Outcome needs { http.Client, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Fs } {
     let rid = req.route_id()
-    if rid == ROUTE_HEALTHZ {
-        return http.Outcome.Reply(http.Response {
-            status: 200u16,
-            content_type: "application/json",
-            headers: "Cache-Control: no-store\r\n",
-            body: http.Body.Text("{\"status\":\"ok\"}"),
-        })
-    }
 
     let client_ip = netutil.resolve_client_ip(
         req.header("x-real-ip"),
@@ -115,7 +108,7 @@ pub fn handle_pulse_request(
 
         if rid == ROUTE_SUB && is_browser_request(ua, accept) {
             let host_hdr = req.header("x-forwarded-host") ?? req.header("host") ?? ""
-            let resp = page.render_subscription_page(state.cfg, state.pcache, short_uuid, host_hdr, now_ns)
+            let resp = page.render_subscription_page(state.cfg, state.pcache, state.tpl_cache, short_uuid, host_hdr, now_ns)
             return http.Outcome.Reply(resp)
         }
 
@@ -130,11 +123,11 @@ pub fn handle_pulse_request(
             short_uuid,
             rid == ROUTE_SUB_XRAY,
             req.method(),
-            ua,
-            accept,
+            move ua,
+            move accept,
             accept_encoding,
-            client_ip,
-            hwid,
+            move client_ip,
+            move hwid,
             now_ns,
         )
         return http.Outcome.Reply(resp)
