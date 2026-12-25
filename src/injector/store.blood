@@ -32,6 +32,7 @@ pub struct InjectorStore {
     pub sources: cache.Loading<str, CachedSource, InjectorError>,
     pub checkers: cache.Loading<str, CheckerSnapshot, CheckerError>,
     pub probe_results: std.sync.Shared<std.sync.Mutex<Vec<ProbeSourceResult>>>,
+    pub tls_roots: std.sync.Shared<std.sync.Mutex<Option<tls.TrustStore>>>,
 }
 
 pub fn InjectorStore.new(cfg: config.Config) -> InjectorStore needs { std.sys.Fs } fails { InjectorError } {
@@ -88,6 +89,7 @@ pub fn InjectorStore.new(cfg: config.Config) -> InjectorStore needs { std.sys.Fs
     }
 
     let empty_probes: Vec<ProbeSourceResult> = []
+    let empty_roots: Option<tls.TrustStore> = .None
     InjectorStore {
         cfg: std.sync.Shared.new(cfg.clone()),
         has_file: !cfg.injectors_file.is_empty(),
@@ -96,6 +98,7 @@ pub fn InjectorStore.new(cfg: config.Config) -> InjectorStore needs { std.sys.Fs
         sources: sources,
         checkers: checkers,
         probe_results: std.sync.Shared.new_mutex(move empty_probes),
+        tls_roots: std.sync.Shared.new_mutex(move empty_roots),
     }
 }
 
@@ -108,6 +111,7 @@ pub fn InjectorStore.share(store: InjectorStore) -> InjectorStore {
         sources: store.sources.share(),
         checkers: store.checkers.share(),
         probe_results: store.probe_results.share(),
+        tls_roots: store.tls_roots.share(),
     }
 }
 
@@ -116,6 +120,7 @@ pub fn InjectorStore.release(move store: InjectorStore) {
     cache.Loading.release(move store.sources)
     cache.Loading.release(move store.checkers)
     std.sync.Shared.release_mutex(move store.probe_results)
+    std.sync.Shared.release_mutex(move store.tls_roots)
     std.sync.Shared.release(move store.initial_spec)
     std.sync.Shared.release(move store.cfg)
 }
@@ -128,8 +133,31 @@ pub fn InjectorStore.close(move store: InjectorStore) {
     cache.Loading.release(move store.sources)
     cache.Loading.release(move store.checkers)
     std.sync.Shared.release_mutex(move store.probe_results)
+    std.sync.Shared.release_mutex(move store.tls_roots)
     std.sync.Shared.release(move store.initial_spec)
     std.sync.Shared.release(move store.cfg)
+}
+
+/// Lazily loads and caches the system TLS TrustStore for reuse across proxied HTTPS fetches and probes.
+pub fn InjectorStore.get_tls_roots(store: InjectorStore) -> Option<tls.TrustStore> needs { std.sys.TlsRoots } {
+    let cached = std.sync.Shared.with_mutex(store.tls_roots) { mut opt => opt.clone() }
+    if cached is .Some(_) {
+        return cached
+    }
+    let loaded: Option<tls.TrustStore> = try {
+        .Some(tls.TrustStore.system()?)
+    } catch {
+        _ => .None
+    }
+    if loaded is .Some(r) {
+        std.sync.Shared.with_mutex(store.tls_roots) { mut opt =>
+            if opt is .None {
+                opt = .Some(r.clone())
+            }
+        }
+        return .Some(r)
+    }
+    .None
 }
 
 /// Atomically publishes a pre-filtered, RTT-sorted SourcePayload and metrics snapshot
@@ -246,9 +274,9 @@ pub fn InjectorStore.get_spec_shared(store: InjectorStore, now_ns: u64) -> std.s
     }
 }
 
-priv fn fetch_http_body(url: str, proxy_url: str, max_bytes: u64) -> Vec<u8> needs { http.Client, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { InjectorError } {
+priv fn fetch_http_body(url: str, proxy_url: str, max_bytes: u64, cached_roots: Option<tls.TrustStore>) -> Vec<u8> needs { http.Client, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { InjectorError } {
     if !proxy_url.is_empty() {
-        let (st, b) = netutil.proxy_http_get(proxy_url, url, 20_000u64, max_bytes) catch {
+        let (st, b) = netutil.proxy_http_get_with_roots(proxy_url, url, 20_000u64, max_bytes, cached_roots) catch {
             e => fail InjectorError { message: "proxy fetch failed: ${e.message}" }
         }
         if st != 200u16 {
@@ -268,10 +296,10 @@ priv fn fetch_http_body(url: str, proxy_url: str, max_bytes: u64) -> Vec<u8> nee
     resp.body
 }
 
-priv fn fetch_source_once(src: SourceSpec) -> CachedSource needs { http.Client, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { InjectorError } {
+priv fn fetch_source_once(src: SourceSpec, cached_roots: Option<tls.TrustStore>) -> CachedSource needs { http.Client, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { InjectorError } {
     match src.kind {
         .UriFeed => {
-            let body = fetch_http_body(src.url, src.proxy_url, config.MAX_FEED_BODY)?
+            let body = fetch_http_body(src.url, src.proxy_url, config.MAX_FEED_BODY, cached_roots)?
             let text = std.text.from_utf8_slice(body.view_of()) catch {
                 std.Malformed { .. } => fail InjectorError { message: "source '${src.name}': invalid UTF-8" }
             }
@@ -288,7 +316,7 @@ priv fn fetch_source_once(src: SourceSpec) -> CachedSource needs { http.Client, 
             CachedSource { payload: payload, nodes: kept_nodes }
         },
         .SubUrl => {
-            let body = fetch_http_body(src.url, src.proxy_url, config.MAX_FEED_BODY)?
+            let body = fetch_http_body(src.url, src.proxy_url, config.MAX_FEED_BODY, cached_roots)?
             let payload = parse_sub_body_to_payload(body.view_of(), src.tag_prefix, src.max_nodes)
             CachedSource { payload: payload, nodes: [] }
         },
@@ -313,8 +341,13 @@ pub fn InjectorStore.get_raw_source(
         return .Some(CachedSource { payload: sp.clone(), nodes: [] })
     }
     let src_copy = src.clone()
+    let roots_opt: Option<tls.TrustStore> = if !src.proxy_url.is_empty() && netutil.contains_ascii_ci(src.url, "https://") {
+        store.get_tls_roots()
+    } else {
+        .None
+    }
     let res = store.sources.get(src.cache_key.clone(), now_ns, { _k =>
-        let cs = fetch_source_once(src_copy.clone()) catch {
+        let cs = fetch_source_once(src_copy.clone(), roots_opt) catch {
             e => return std.Result.Err(e)
         }
         std.Result.Ok(cs)
@@ -359,8 +392,13 @@ pub fn InjectorStore.get_payload(
         return .Some(sp.clone())
     }
     let src_copy = src.clone()
+    let roots_opt: Option<tls.TrustStore> = if !src.proxy_url.is_empty() && netutil.contains_ascii_ci(src.url, "https://") {
+        store.get_tls_roots()
+    } else {
+        .None
+    }
     let res = store.sources.get(src.cache_key.clone(), now_ns, { _k =>
-        let cs = fetch_source_once(src_copy.clone()) catch {
+        let cs = fetch_source_once(src_copy.clone(), roots_opt) catch {
             e => return std.Result.Err(e)
         }
         std.Result.Ok(cs)

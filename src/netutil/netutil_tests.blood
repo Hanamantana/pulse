@@ -35,3 +35,70 @@ test "proxy_url_parser_and_happ_headers" {
         assert is_happ_only_header("color-profile", "dark")
     }
 }
+
+test "ascii_lower_fast_path_and_conversion" {
+    assert ascii_lower("") == ""
+    assert ascii_lower("already-lower-123_/:.") == "already-lower-123_/:."
+    assert ascii_lower("привет-lower-42") == "привет-lower-42"
+    assert ascii_lower("UPPER") == "upper"
+    assert ascii_lower("Content-Type") == "content-type"
+    assert ascii_lower("prefix-End") == "prefix-end"
+    assert ascii_lower("Start-suffix") == "start-suffix"
+    assert ascii_lower("Mixed_UTF8_Привет_XYZ") == "mixed_utf8_Привет_xyz"
+}
+
+test "bytes_find_crlfcrlf_from_incremental_boundaries" {
+    // Too short or missing terminator
+    assert bytes_find_crlfcrlf_from(std.bytes.of_str("").view_of(), 0u64) is .None
+    assert bytes_find_crlfcrlf_from(std.bytes.of_str("\r\n\r").view_of(), 0u64) is .None
+    assert bytes_find_crlfcrlf_from(std.bytes.of_str("HTTP/1.1 200 OK\r\n").view_of(), 0u64) is .None
+
+    // Direct match at offset 0 and start past limit
+    let exact = std.bytes.of_str("\r\n\r\n")
+    assert bytes_find_crlfcrlf_from(exact.view_of(), 0u64) == .Some(0u64)
+    assert bytes_find_crlfcrlf_from(exact.view_of(), 1u64) is .None
+
+    // Incremental scan across split boundaries:
+    // 1) Split 3+1: "...\r\n\r" then "\n"
+    let b1 = std.bytes.Bytes.with_capacity(64u64)
+    b1.push_str("HTTP/1.1 204 No Content\r\n\r")
+    let prev1 = b1.len()
+    assert bytes_find_crlfcrlf_from(b1.view_of(), 0u64) is .None
+    b1.push_str("\n")
+    let scan1 = if prev1 >= 3u64 { prev1 - 3u64 } else { 0u64 }
+    assert bytes_find_crlfcrlf_from(b1.view_of(), scan1) == .Some(23u64)
+
+    // 2) Split 2+2: "...\r\n" then "\r\nbody"
+    let b2 = std.bytes.Bytes.with_capacity(64u64)
+    b2.push_str("HTTP/1.1 200 OK\r\n")
+    let prev2 = b2.len()
+    assert bytes_find_crlfcrlf_from(b2.view_of(), 0u64) is .None
+    b2.push_str("\r\nbody")
+    let scan2 = if prev2 >= 3u64 { prev2 - 3u64 } else { 0u64 }
+    assert bytes_find_crlfcrlf_from(b2.view_of(), scan2) == .Some(15u64)
+
+    // 3) Split 1+3: "...\r" then "\n\r\n"
+    let b3 = std.bytes.Bytes.with_capacity(64u64)
+    b3.push_str("HTTP/1.1 200 OK\r")
+    let prev3 = b3.len()
+    assert bytes_find_crlfcrlf_from(b3.view_of(), 0u64) is .None
+    b3.push_str("\n\r\n")
+    let scan3 = if prev3 >= 3u64 { prev3 - 3u64 } else { 0u64 }
+    assert bytes_find_crlfcrlf_from(b3.view_of(), scan3) == .Some(15u64)
+
+    // 4) 1-byte-at-a-time arrival across the full sequence
+    let full = std.bytes.of_str("HTTP/1.1 200 Connection Established\r\n\r\n")
+    let acc = std.bytes.Bytes.with_capacity(64u64)
+    let found: Option<u64> = .None
+    for i in 0u64..full.len() {
+        let prev = acc.len()
+        acc.push_byte(full[i])
+        let sf = if prev >= 3u64 { prev - 3u64 } else { 0u64 }
+        if bytes_find_crlfcrlf_from(acc.view_of(), sf) is .Some(pos) {
+            found = .Some(pos)
+            assert i == full.len() - 1u64
+            break
+        }
+    }
+    assert found == .Some(35u64)
+}
