@@ -112,9 +112,9 @@ pub fn PanelCache.new(cfg: config.Config) -> PanelCache fails { PanelError } {
     let hosts = cache.Loading.new<str, Vec<CachedHostEntry>, PanelError>(cache.Loading.Config {
         max_entries: 1u64,
         policy: cache.Policy.Lru,
-        ttl_ns: 300_000_000_000u64,
-        stale_ns: 900_000_000_000u64,
-        retry_ns: 30_000_000_000u64,
+        ttl_ns: 30_000_000_000u64,
+        stale_ns: 60_000_000_000u64,
+        retry_ns: 15_000_000_000u64,
         refresh_queue: 4u64,
     }) catch {
         _ => {
@@ -520,7 +520,7 @@ pub fn panel_fetch_hosts(cfg: config.Config) -> Vec<CachedHostEntry> needs { htt
     parse_hosts_json(raw.view_of())?
 }
 
-pub fn find_host_by_tag(hosts: [CachedHostEntry], tag: str) -> (str, str, str) {
+priv fn find_host_by_tag_opt(hosts: [CachedHostEntry], tag: str) -> Option<(str, str, str)> {
     for h in hosts {
         let has_tag = (!h.tag.is_empty() && netutil.ascii_eq_ignore_case(h.tag, tag))
             || (!h.remark.is_empty() && netutil.ascii_eq_ignore_case(h.remark, tag))
@@ -533,10 +533,14 @@ pub fn find_host_by_tag(hosts: [CachedHostEntry], tag: str) -> (str, str, str) {
             }
         }
         if has_tag {
-            return (h.remark.clone(), h.xray_json_template_uuid.clone(), h.inline_xray_json_template.clone())
+            return .Some((h.remark.clone(), h.xray_json_template_uuid.clone(), h.inline_xray_json_template.clone()))
         }
     }
-    ("", "", "")
+    .None
+}
+
+pub fn find_host_by_tag(hosts: [CachedHostEntry], tag: str) -> (str, str, str) {
+    find_host_by_tag_opt(hosts, tag) ?? ("", "", "")
 }
 
 priv fn resolve_host_template(
@@ -879,10 +883,25 @@ priv fn load_host_template_cached(
         std.Result.Ok(sh) => sh,
         std.Result.Err(e) => return std.Result.Err(e),
     }
-    let (matched_remark, matched_tpl_uuid, inline_tpl_str) = std.sync.Shared.with(hosts_sh) { hlist =>
-        find_host_by_tag(hlist.view_of(), tag)
+    let found = std.sync.Shared.with(hosts_sh) { hlist =>
+        find_host_by_tag_opt(hlist.view_of(), tag)
     }
     std.sync.Shared.release(move hosts_sh)
+    let (matched_remark, matched_tpl_uuid, inline_tpl_str) = match found {
+        .Some(m) => m,
+        .None => {
+            hosts_cache.invalidate("all")
+            let refreshed_sh = match load_cached_hosts(hosts_cache, cfg_sh, now_ns) {
+                std.Result.Ok(sh) => sh,
+                std.Result.Err(e) => return std.Result.Err(e),
+            }
+            let retry_found = std.sync.Shared.with(refreshed_sh) { hlist =>
+                find_host_by_tag_opt(hlist.view_of(), tag)
+            }
+            std.sync.Shared.release(move refreshed_sh)
+            retry_found ?? ("", "", "")
+        },
+    }
     std.sync.Shared.with(cfg_sh) { c =>
         let h = resolve_host_template(c, matched_remark.clone(), matched_tpl_uuid, inline_tpl_str) catch {
             e => return std.Result.Err(e)

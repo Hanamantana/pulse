@@ -176,11 +176,11 @@ pub fn deliver_subscription(
             }
         }
     }
-    let had_stale = false
+    let stale_entry: Option<CachedSubEntry> = .None
     if scache.enabled {
         match scache.try_serve(cache_key, is_head, accept_gzip, now_ns) {
             .Hit(resp) => return resp,
-            .StaleNeedsRevalidate => { had_stale = true },
+            .StaleNeedsRevalidate(entry) => { stale_entry = .Some(move entry) },
             .Miss => (),
         }
     }
@@ -209,10 +209,8 @@ pub fn deliver_subscription(
     }, now_ns) catch {
         e => {
             scache.trip_breaker(now_ns)
-            if had_stale {
-                if scache.serve_stale(cache_key, is_head, accept_gzip, now_ns) is .Some(resp) {
-                    return resp
-                }
+            if stale_entry is .Some(entry) {
+                return build_cached_response(move entry, is_head, accept_gzip, "STALE")
             }
             let status: u16 = if e.timed_out { 504u16 } else { 502u16 }
             return http.Response {
@@ -226,10 +224,8 @@ pub fn deliver_subscription(
 
     if upstream.status >= 500u16 {
         scache.trip_breaker(now_ns)
-        if had_stale {
-            if scache.serve_stale(cache_key, is_head, accept_gzip, now_ns) is .Some(resp) {
-                return resp
-            }
+        if stale_entry is .Some(entry) {
+            return build_cached_response(move entry, is_head, accept_gzip, "STALE")
         }
     } else if upstream.status >= 400u16 {
         scache.reset_breaker()

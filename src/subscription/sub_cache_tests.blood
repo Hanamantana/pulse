@@ -181,12 +181,35 @@ test "sub_cache_try_serve_and_serve_stale" {
         assert false
     }
 
-    // Stale with breaker closed -> StaleNeedsRevalidate (no copy)
-    assert sc.try_serve("k_serve", false, true, t0 + 70u64 * sec) is .StaleNeedsRevalidate
+    // Stale with breaker closed -> StaleNeedsRevalidate with owned fallback entry
+    if sc.try_serve("k_serve", false, true, t0 + 70u64 * sec) is .StaleNeedsRevalidate(stale_entry) {
+        // Fallback survives cache eviction during upstream revalidation
+        sc.remove("k_serve", t0 + 71u64 * sec)
+        assert sc.lookup("k_serve", t0 + 71u64 * sec) is .Miss
+        let resp_fallback = build_cached_response(move stale_entry, false, false, "STALE")
+        assert resp_fallback.headers.contains("X-Pulse-Cache: STALE")
+        if resp_fallback.body is http.Body.Bytes(b) {
+            let s = std.text.from_utf8_slice(b.view_of()) catch { _ => { assert false; return () } }
+            assert s == raw_text
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
 
-    // Explicit serve_stale fallback
+    // Re-insert for serve_stale and breaker-open checks
+    sc.put("k_serve", "text/yaml", "profile-title: test\r\n", raw_bytes.view_of(), t0)
+
+    // Explicit serve_stale fallback (decompresses outside shard lock)
     if sc.serve_stale("k_serve", false, false, t0 + 71u64 * sec) is .Some(resp_stale) {
         assert resp_stale.headers.contains("X-Pulse-Cache: STALE")
+        if resp_stale.body is http.Body.Bytes(b) {
+            let s = std.text.from_utf8_slice(b.view_of()) catch { _ => { assert false; return () } }
+            assert s == raw_text
+        } else {
+            assert false
+        }
     } else {
         assert false
     }

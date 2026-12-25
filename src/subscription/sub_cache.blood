@@ -21,7 +21,12 @@ pub enum SubCacheLookup {
 pub enum SubCacheServe {
     Miss,
     Hit(http.Response),
-    StaleNeedsRevalidate,
+    StaleNeedsRevalidate(CachedSubEntry),
+}
+
+priv enum TryServeLocked {
+    Ready(SubCacheServe),
+    Decompress(CachedSubEntry, str),
 }
 
 pub struct SubCache {
@@ -168,21 +173,31 @@ pub fn SubCache.try_serve(
     }
     let breaker_open = sc.is_breaker_open(now_ns)
     let soft_ttl_ns = sc.soft_ttl_ns
-    let res = std.sync.Mutex.with(sc.shards.shard_for_str(key)) { mut shard =>
+    let locked = std.sync.Mutex.with(sc.shards.shard_for_str(key)) { mut shard =>
         shard.with_get_mut_at(key, now_ns) { mut entry =>
             let is_fresh = soft_ttl_ns > 0u64
                 && now_ns >= entry.fetched_ns
                 && (now_ns - entry.fetched_ns) < soft_ttl_ns
             if is_fresh {
-                return SubCacheServe.Hit(build_cached_response_ref(entry, is_head, accept_gzip, "HIT"))
+                if is_head || accept_gzip {
+                    return TryServeLocked.Ready(SubCacheServe.Hit(build_cached_response_ref(entry, is_head, accept_gzip, "HIT")))
+                }
+                return TryServeLocked.Decompress(entry.clone(), "HIT")
             }
             if breaker_open {
-                return SubCacheServe.Hit(build_cached_response_ref(entry, is_head, accept_gzip, "STALE"))
+                if is_head || accept_gzip {
+                    return TryServeLocked.Ready(SubCacheServe.Hit(build_cached_response_ref(entry, is_head, accept_gzip, "STALE")))
+                }
+                return TryServeLocked.Decompress(entry.clone(), "STALE")
             }
-            SubCacheServe.StaleNeedsRevalidate
+            TryServeLocked.Ready(SubCacheServe.StaleNeedsRevalidate(entry.clone()))
         }
     }
-    res ?? SubCacheServe.Miss
+    match locked {
+        .Some(.Ready(served)) => served,
+        .Some(.Decompress(entry, cache_state)) => SubCacheServe.Hit(build_cached_response(move entry, false, false, cache_state)),
+        .None => SubCacheServe.Miss,
+    }
 }
 
 pub fn SubCache.serve_stale(
@@ -195,11 +210,20 @@ pub fn SubCache.serve_stale(
     if !sc.enabled {
         return .None
     }
-    std.sync.Mutex.with(sc.shards.shard_for_str(key)) { mut shard =>
-        shard.with_get_mut_at(key, now_ns) { mut entry =>
-            build_cached_response_ref(entry, is_head, accept_gzip, "STALE")
+    if is_head || accept_gzip {
+        return std.sync.Mutex.with(sc.shards.shard_for_str(key)) { mut shard =>
+            shard.with_get_mut_at(key, now_ns) { mut entry =>
+                build_cached_response_ref(entry, is_head, accept_gzip, "STALE")
+            }
         }
     }
+    let entry_opt = std.sync.Mutex.with(sc.shards.shard_for_str(key)) { mut shard =>
+        shard.get_at(key, now_ns)
+    }
+    let .Some(entry) = entry_opt else {
+        return .None
+    }
+    .Some(build_cached_response(move entry, false, false, "STALE"))
 }
 
 pub fn SubCache.put(
