@@ -68,19 +68,28 @@ pub fn merge_mihomo_linked(move primary: codec.JsonVal, linked_docs: [codec.Json
         .Obj(fs) => fs,
         other => return (other, false),
     }
-    let proxies: Vec<codec.JsonVal> = []
+    let had_proxies = false
+    let proxies_taken = codec.json_obj_take(mut fields, "proxies")
+    let proxies: Vec<codec.JsonVal> = match move proxies_taken {
+        .Some(pv) => match move pv {
+            .Arr(parr) => {
+                had_proxies = true
+                parr
+            },
+            other => {
+                codec.json_obj_set(mut fields, "proxies", move other)
+                []
+            },
+        },
+        .None => [],
+    }
     let primary_names: std.SecureMap<str, bool> = netutil.secure_map_new<bool>()
     let used_names: std.SecureMap<str, bool> = netutil.secure_map_new<bool>()
-    if codec.json_obj_get(fields.view_of(), "proxies") is .Some(pv) {
-        if pv is .Arr(parr) {
-            for p in parr {
-                if p is .Obj(pfs) {
-                    if codec.json_obj_get_str(pfs.view_of(), "name") is .Some(nm) {
-                        primary_names.insert(nm.clone(), true)
-                        used_names.insert(nm, true)
-                    }
-                }
-                proxies.push(p.clone())
+    for p in proxies {
+        if p is .Obj(pfs) {
+            if codec.json_obj_get_str(pfs.view_of(), "name") is .Some(nm) {
+                primary_names.insert(nm.clone(), true)
+                used_names.insert(nm, true)
             }
         }
     }
@@ -105,77 +114,94 @@ pub fn merge_mihomo_linked(move primary: codec.JsonVal, linked_docs: [codec.Json
         }
     }
     if added_names.len() == 0u64 {
+        if had_proxies {
+            codec.json_obj_set(mut fields, "proxies", codec.JsonVal.Arr(proxies))
+        }
         return (codec.JsonVal.Obj(fields), false)
     }
 
     codec.json_obj_set(mut fields, "proxies", codec.JsonVal.Arr(proxies))
 
-    if codec.json_obj_get(fields.view_of(), "proxy-groups") is .Some(gv) {
-        if gv is .Arr(garr) {
-            let new_groups: Vec<codec.JsonVal> = []
-            let inserted_anywhere = false
-            for g in garr {
-                if g is .Obj(gfs) {
-                    let mgfs = gfs.clone()
-                    let gtype = netutil.ascii_lower(codec.json_obj_get_str(mgfs.view_of(), "type") ?? "")
-                    let is_selectable = gtype == "select" || gtype == "url-test" || gtype == "fallback" || gtype == "load-balance"
-                    if is_selectable {
-                        if codec.json_obj_get(mgfs.view_of(), "proxies") is .Some(gpv) {
-                            if gpv is .Arr(gparr) {
-                                let refs_primary = false
-                                for item in gparr {
-                                    if item is .Str(s) {
-                                        if primary_names.get_view(s) is .Some(_) {
-                                            refs_primary = true
-                                            break
-                                        }
-                                    }
-                                }
-                                if refs_primary {
-                                    let upd: Vec<codec.JsonVal> = []
-                                    for item in gparr { upd.push(item.clone()) }
-                                    for an in added_names { upd.push(codec.JsonVal.Str(an.clone())) }
-                                    codec.json_obj_set(mut mgfs, "proxies", codec.JsonVal.Arr(upd))
-                                    inserted_anywhere = true
-                                }
-                            }
-                        }
-                    }
-                    new_groups.push(codec.JsonVal.Obj(mgfs))
-                } else {
-                    new_groups.push(g.clone())
-                }
-            }
-            if !inserted_anywhere {
-                let fallback_groups: Vec<codec.JsonVal> = []
-                let done = false
-                for g in new_groups {
-                    if !done {
-                        if g is .Obj(gfs) {
+    let groups_taken = codec.json_obj_take(mut fields, "proxy-groups")
+    match move groups_taken {
+        .Some(gv) => match move gv {
+            .Arr(garr) => {
+                let inserted_anywhere = false
+                let first_select_idx: Option<u64> = .None
+                for i in 0u64..garr.len() {
+                    let g = std.mem.replace(mut garr[i], codec.JsonVal.Null)
+                    match move g {
+                        .Obj(gfs) => {
                             let gtype = netutil.ascii_lower(codec.json_obj_get_str(gfs.view_of(), "type") ?? "")
-                            if gtype == "select" {
-                                if codec.json_obj_get(gfs.view_of(), "proxies") is .Some(gpv) {
-                                    if gpv is .Arr(gparr) {
-                                        let mgfs = gfs.clone()
-                                        let upd: Vec<codec.JsonVal> = []
-                                        for item in gparr { upd.push(item.clone()) }
-                                        for an in added_names { upd.push(codec.JsonVal.Str(an.clone())) }
-                                        codec.json_obj_set(mut mgfs, "proxies", codec.JsonVal.Arr(upd))
-                                        fallback_groups.push(codec.JsonVal.Obj(mgfs))
-                                        done = true
-                                        continue
-                                    }
+                            let is_selectable = gtype == "select" || gtype == "url-test" || gtype == "fallback" || gtype == "load-balance"
+                            if is_selectable {
+                                let gp_taken = codec.json_obj_take(mut gfs, "proxies")
+                                match move gp_taken {
+                                    .Some(gpv) => match move gpv {
+                                        .Arr(gparr) => {
+                                            if gtype == "select" && first_select_idx.is_none() {
+                                                first_select_idx = .Some(i)
+                                            }
+                                            let refs_primary = false
+                                            for item in gparr {
+                                                if item is .Str(s) {
+                                                    if primary_names.get_view(s) is .Some(_) {
+                                                        refs_primary = true
+                                                        break
+                                                    }
+                                                }
+                                            }
+                                            if refs_primary {
+                                                for an in added_names {
+                                                    gparr.push(codec.JsonVal.Str(an.clone()))
+                                                }
+                                                inserted_anywhere = true
+                                            }
+                                            codec.json_obj_set(mut gfs, "proxies", codec.JsonVal.Arr(gparr))
+                                        },
+                                        other => codec.json_obj_set(mut gfs, "proxies", move other),
+                                    },
+                                    .None => (),
                                 }
                             }
+                            garr[i] = codec.JsonVal.Obj(gfs)
+                        },
+                        other => {
+                            garr[i] = other
+                        },
+                    }
+                }
+                if !inserted_anywhere {
+                    if first_select_idx is .Some(idx) {
+                        let g = std.mem.replace(mut garr[idx], codec.JsonVal.Null)
+                        match move g {
+                            .Obj(gfs) => {
+                                let gp_taken = codec.json_obj_take(mut gfs, "proxies")
+                                match move gp_taken {
+                                    .Some(gpv) => match move gpv {
+                                        .Arr(gparr) => {
+                                            for an in added_names {
+                                                gparr.push(codec.JsonVal.Str(an.clone()))
+                                            }
+                                            codec.json_obj_set(mut gfs, "proxies", codec.JsonVal.Arr(gparr))
+                                        },
+                                        other => codec.json_obj_set(mut gfs, "proxies", move other),
+                                    },
+                                    .None => (),
+                                }
+                                garr[idx] = codec.JsonVal.Obj(gfs)
+                            },
+                            other => {
+                                garr[idx] = other
+                            },
                         }
                     }
-                    fallback_groups.push(g.clone())
                 }
-                codec.json_obj_set(mut fields, "proxy-groups", codec.JsonVal.Arr(fallback_groups))
-            } else {
-                codec.json_obj_set(mut fields, "proxy-groups", codec.JsonVal.Arr(new_groups))
-            }
-        }
+                codec.json_obj_set(mut fields, "proxy-groups", codec.JsonVal.Arr(garr))
+            },
+            other => codec.json_obj_set(mut fields, "proxy-groups", move other),
+        },
+        .None => (),
     }
 
     (codec.JsonVal.Obj(fields), true)
@@ -191,23 +217,32 @@ pub fn merge_singbox_linked(move primary: codec.JsonVal, linked_docs: [codec.Jso
         .Obj(fs) => fs,
         other => return (other, false),
     }
-    let outbounds: Vec<codec.JsonVal> = []
+    let had_outbounds = false
+    let obs_taken = codec.json_obj_take(mut fields, "outbounds")
+    let outbounds: Vec<codec.JsonVal> = match move obs_taken {
+        .Some(ov) => match move ov {
+            .Arr(oarr) => {
+                had_outbounds = true
+                oarr
+            },
+            other => {
+                codec.json_obj_set(mut fields, "outbounds", move other)
+                []
+            },
+        },
+        .None => [],
+    }
     let primary_node_tags: std.SecureMap<str, bool> = netutil.secure_map_new<bool>()
     let used_tags: std.SecureMap<str, bool> = netutil.secure_map_new<bool>()
-    if codec.json_obj_get(fields.view_of(), "outbounds") is .Some(ov) {
-        if ov is .Arr(oarr) {
-            for o in oarr {
-                if o is .Obj(ofs) {
-                    let tag = codec.json_obj_get_str(ofs.view_of(), "tag") ?? ""
-                    let otype = codec.json_obj_get_str(ofs.view_of(), "type") ?? ""
-                    if !tag.is_empty() {
-                        used_tags.insert(tag.clone(), true)
-                        if !is_singbox_meta_outbound(otype) {
-                            primary_node_tags.insert(tag, true)
-                        }
-                    }
+    for o in outbounds {
+        if o is .Obj(ofs) {
+            let tag = codec.json_obj_get_str(ofs.view_of(), "tag") ?? ""
+            let otype = codec.json_obj_get_str(ofs.view_of(), "type") ?? ""
+            if !tag.is_empty() {
+                used_tags.insert(tag.clone(), true)
+                if !is_singbox_meta_outbound(otype) {
+                    primary_node_tags.insert(tag, true)
                 }
-                outbounds.push(o.clone())
             }
         }
     }
@@ -237,44 +272,52 @@ pub fn merge_singbox_linked(move primary: codec.JsonVal, linked_docs: [codec.Jso
         }
     }
     if added_tags.len() == 0u64 {
+        if had_outbounds {
+            codec.json_obj_set(mut fields, "outbounds", codec.JsonVal.Arr(outbounds))
+        }
         return (codec.JsonVal.Obj(fields), false)
     }
 
-    let updated_obs: Vec<codec.JsonVal> = []
-    for o in outbounds {
-        if o is .Obj(ofs) {
-            let otype = netutil.ascii_lower(codec.json_obj_get_str(ofs.view_of(), "type") ?? "")
-            if otype == "selector" || otype == "urltest" {
-                if codec.json_obj_get(ofs.view_of(), "outbounds") is .Some(subv) {
-                    if subv is .Arr(subarr) {
-                        let refs_node = false
-                        for item in subarr {
-                            if item is .Str(s) {
-                                if primary_node_tags.get_view(s) is .Some(_) {
-                                    refs_node = true
-                                    break
+    for i in 0u64..outbounds.len() {
+        let o = std.mem.replace(mut outbounds[i], codec.JsonVal.Null)
+        match move o {
+            .Obj(ofs) => {
+                let otype = netutil.ascii_lower(codec.json_obj_get_str(ofs.view_of(), "type") ?? "")
+                if otype == "selector" || otype == "urltest" {
+                    let sub_taken = codec.json_obj_take(mut ofs, "outbounds")
+                    match move sub_taken {
+                        .Some(subv) => match move subv {
+                            .Arr(subarr) => {
+                                let refs_node = false
+                                for item in subarr {
+                                    if item is .Str(s) {
+                                        if primary_node_tags.get_view(s) is .Some(_) {
+                                            refs_node = true
+                                            break
+                                        }
+                                    }
                                 }
-                            }
-                        }
-                        if refs_node {
-                            let mfs = ofs.clone()
-                            let nsub: Vec<codec.JsonVal> = []
-                            for item in subarr { nsub.push(item.clone()) }
-                            for at in added_tags { nsub.push(codec.JsonVal.Str(at.clone())) }
-                            codec.json_obj_set(mut mfs, "outbounds", codec.JsonVal.Arr(nsub))
-                            updated_obs.push(codec.JsonVal.Obj(mfs))
-                            continue
-                        }
+                                if refs_node {
+                                    for at in added_tags {
+                                        subarr.push(codec.JsonVal.Str(at.clone()))
+                                    }
+                                }
+                                codec.json_obj_set(mut ofs, "outbounds", codec.JsonVal.Arr(subarr))
+                            },
+                            other => codec.json_obj_set(mut ofs, "outbounds", move other),
+                        },
+                        .None => (),
                     }
                 }
-            }
+                outbounds[i] = codec.JsonVal.Obj(ofs)
+            },
+            other => {
+                outbounds[i] = other
+            },
         }
-        updated_obs.push(o.clone())
     }
-    for ao in added_objs {
-        updated_obs.push(ao.clone())
-    }
-    codec.json_obj_set(mut fields, "outbounds", codec.JsonVal.Arr(updated_obs))
+    outbounds.append_move(move added_objs)
+    codec.json_obj_set(mut fields, "outbounds", codec.JsonVal.Arr(outbounds))
     (codec.JsonVal.Obj(fields), true)
 }
 

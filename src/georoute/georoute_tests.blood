@@ -13,3 +13,90 @@ test "routing_header_parse_both_happ_and_incy" {
     assert netutil.is_happ_only_header("routing", "happ://routing/off")
     assert netutil.is_happ_only_header("color-profile", "dark")
 }
+
+priv fn make_test_geosite_dat() -> Vec<u8> {
+    // Domain { type = 2 (domain), value = "example.org" }
+    // field 1 (varint): 0x08 0x02
+    // field 2 (len-delimited, len=11): 0x12 0x0b "example.org"
+    let d1: Vec<u8> = [0x08u8, 0x02u8, 0x12u8, 0x0bu8]
+    for b in std.bytes.of_str("example.org") { d1.push(b) }
+    // GeoSite { country_code = "testcat", domain = [d1] }
+    let entry: Vec<u8> = [0x0au8, 0x07u8]
+    for b in std.bytes.of_str("testcat") { entry.push(b) }
+    entry.push(0x12u8)
+    entry.push(d1.len().to_u8())
+    for b in d1 { entry.push(b) }
+    // GeoSiteList { entry = [entry] }
+    let list: Vec<u8> = [0x0au8, entry.len().to_u8()]
+    for b in entry { list.push(b) }
+    list
+}
+
+test "georoute_shared_lru_and_skip_unmodified" {
+    provide { std.sys.Host } {
+        let raw_dat = make_test_geosite_dat()
+        let dat = index_geo_dat(move raw_dat, true)?
+        let doc_json = "[{\"remarks\":\"plain\",\"routing\":{\"rules\":[{\"domain\":[\"example.net\"]}]}},{\"remarks\":\"geo\",\"routing\":{\"rules\":[{\"domain\":[\"keep.me\"]},{\"domain\":[\"geosite:testcat\",\"literal.io\"]}]},\"dns\":{\"servers\":[{\"address\":\"1.1.1.1\",\"domains\":[\"plain.dns\"]},{\"address\":\"8.8.8.8\",\"domains\":[\"geosite:testcat\"]}]}}]"
+        let root = codec.json_parse(std.bytes.of_str(doc_json).view_of())?
+        let plain_root = codec.json_parse(std.bytes.of_str("[{\"remarks\":\"nogeo\",\"routing\":{\"rules\":[{\"domain\":[\"a.com\"]}]}}]").view_of())?
+        let store = GeoStore.new()?
+        let dat_sh = std.sync.Shared.new(move dat)
+        let sf: Option<std.sync.Shared<GeoDatFile>> = .Some(std.sync.Shared.share(dat_sh))
+        let no_ip: Option<std.sync.Shared<GeoDatFile>> = .None
+
+        let (expanded, ch) = expand_xray_doc_geo(
+            move root,
+            "https://example.com/geosite.dat",
+            sf,
+            "",
+            no_ip,
+            store,
+        )
+        assert ch
+        let out_str = codec.json_stringify_str(expanded)
+        assert out_str.contains("example.net")
+        assert out_str.contains("keep.me")
+        assert out_str.contains("domain:example.org")
+        assert out_str.contains("literal.io")
+        assert out_str.contains("plain.dns")
+        assert !out_str.contains("geosite:testcat")
+
+        // Second lookup hits the Shared<Vec<str>> LRU without re-decoding or cloning
+        let hit_opt = std.sync.Shared.with(dat_sh) { f =>
+            store.lookup_category("https://example.com/geosite.dat", f, "testcat", true)
+        }
+        match move hit_opt {
+            .Some(sh) => {
+                let first = std.sync.Shared.with(sh) { v =>
+                    if v.len() > 0u64 { v[0u64].clone() } else { "" }
+                }
+                assert first == "domain:example.org"
+                std.sync.Shared.release(move sh)
+            },
+            .None => assert false,
+        }
+
+        // Unmodified doc returns ch == false without altering content
+        let (plain_out, plain_ch) = expand_xray_doc_geo(
+            move plain_root,
+            "https://example.com/geosite.dat",
+            sf,
+            "",
+            no_ip,
+            store,
+        )
+        assert !plain_ch
+        assert codec.json_stringify_str(plain_out).contains("a.com")
+
+        match move sf {
+            .Some(s) => std.sync.Shared.release(move s),
+            .None => (),
+        }
+        match move no_ip {
+            .Some(s) => std.sync.Shared.release(move s),
+            .None => (),
+        }
+        std.sync.Shared.release(move dat_sh)
+        store.close()
+    }
+}
