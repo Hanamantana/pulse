@@ -6,14 +6,14 @@
 #   - Built-in Xray prober (`checker: builtin` in injectors.yaml, bundled in image)
 #
 # Usage:
-#   curl -fsSLO https://raw.githubusercontent.com/Hanamantana/pulse/v1.1/deploy/compose.host.yaml
-#   curl -fsSL https://raw.githubusercontent.com/Hanamantana/pulse/v1.1/deploy/.env.example -o .env
+#   curl -fsSLO https://raw.githubusercontent.com/Hanamantana/pulse/v1.2/deploy/compose.host.yaml
+#   curl -fsSL https://raw.githubusercontent.com/Hanamantana/pulse/v1.2/deploy/.env.example -o .env
 #   # Edit .env (REMNAWAVE_URL, REMNAWAVE_TOKEN, SUBPAGE_CONFIG_UUID)
 #   docker compose -f compose.host.yaml up -d
 
 services:
   pulse:
-    image: ghcr.io/hanamantana/pulse:1.1
+    image: ghcr.io/hanamantana/pulse:1.2
     container_name: pulse
     network_mode: host
     restart: unless-stopped
