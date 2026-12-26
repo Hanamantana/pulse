@@ -1,0 +1,33 @@
+namespace subscription;
+
+test "xray_template_only_for_append_with_xray_outbounds" {
+    provide { std.sys.Host } {
+        let yaml = """
+sources:
+  pool:
+    type: raw
+    xray: [{tag: injected, protocol: freedom}]
+hosts:
+  - name: Extra
+    mode: append
+    source: pool
+    xray: {template_host: base}
+"""
+        let spec = injector.parse_injector_spec_bytes(std.bytes.of_str(yaml).view_of())?
+        let mount = spec.hosts[0u64].clone()
+        let payload = spec.sources[0u64].static_payload
+        let other = injector.SourcePayload.empty()
+        other.singbox_outbounds.push(codec.JsonVal.Raw("{}"))
+
+        assert !needs_xray_template(mount, .Drop, payload)
+        assert !needs_xray_template(mount, .Keep, payload)
+        assert !needs_xray_template(mount, .UseSource("pool"), .None)
+        assert !needs_xray_template(mount, .UseSource("pool"), .Some(other))
+        assert needs_xray_template(mount, .UseSource("pool"), payload)
+        mount.mode = .ReplaceHost
+        assert !needs_xray_template(mount, .UseSource("pool"), payload)
+        mount.mode = .Append
+        mount.xray.template_host = ""
+        assert !needs_xray_template(mount, .UseSource("pool"), payload)
+    }
+}
