@@ -63,6 +63,12 @@ test "remnawave_subpage_v1_config_parsing_and_render" {
         }
         let custom = render_custom_template("<h1>{{TITLE}}</h1><p>{{USERNAME}}:{{TRAFFIC_USED}}/{{TRAFFIC_LIMIT}}</p>{{QR_SVG}}|{{TV_ENABLED}}|{{CSP_NONCE}}|{{UNKNOWN}}", ctx, "n123")
         assert custom == "<h1>My &lt;VPN&gt;</h1><p>bob:1 KB/Unlimited</p><svg/>|true|n123|{{UNKNOWN}}"
+
+        let json = render_custom_template("{{PAGE_DATA_JSON}}", ctx, "n123")
+        assert json.contains("\"title\":\"My \\u003cVPN\\u003e\"")
+        assert render_custom_template("{{PAGE_DATA_JSON}}|{{PAGE_DATA_JSON}}", ctx, "n123") == "$json|$json"
+        assert render_custom_template("{{PAGE_DATA_JSON} {{TITLE}}", ctx, "n123") == "{{PAGE_DATA_JSON} My &lt;VPN&gt;"
+        assert render_custom_template("{{CSP_NONCE}}", ctx, "{{PAGE_DATA_JSON}}") == "{{PAGE_DATA_JSON}}"
     }
 }
 

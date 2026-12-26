@@ -446,7 +446,11 @@ priv fn render_custom_template(tpl: str, ctx: SubPageContext, nonce: str) -> str
     if !tpl.contains("{{") {
         return tpl.clone()
     }
-    let data_json = escape_json_for_script(build_page_data_json(ctx))
+    let data_json = if tpl.contains("{{PAGE_DATA_JSON}}") {
+        escape_json_for_script(build_page_data_json(ctx))
+    } else {
+        ""
+    }
     let used_str = format_bytes_human(ctx.used_bytes)
     let limit_str = if ctx.limit_bytes == 0u64 { "Unlimited" } else { format_bytes_human(ctx.limit_bytes) }
     let vars: Vec<TplVar> = [
