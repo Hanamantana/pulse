@@ -139,6 +139,65 @@ test "linked_subs_xray_hosts_outbounds_chains_and_drop_anchors" {
     }
 }
 
+test "linked_subs_suffixes_fill_gaps_and_skip_later_reservations" {
+    provide { std.sys.Host } {
+        let sp = enabled_linked_spec()
+        sp.xray_outbounds = true
+        let empty: Vec<str> = []
+        let primary = """
+[
+  {"remarks":"A","outbounds":[{"tag":"proxy","protocol":"vless"},{"tag":"proxy-4","protocol":"vless"}]},
+  {"remarks":"A (4)","outbounds":[]}
+]
+"""
+        let child1 = """
+[
+  {"remarks":"A","outbounds":[{"tag":"proxy","protocol":"vless","id":1}]},
+  {"remarks":"A (3)","outbounds":[{"tag":"proxy-3","protocol":"vless","id":2}]}
+]
+"""
+        let child2 = """
+[
+  {"remarks":"A","outbounds":[{"tag":"proxy","protocol":"vless","id":3},{"tag":"exit","protocol":"vless","proxySettings":{"tag":"proxy"}}]},
+  {"remarks":"A (2)","outbounds":[]}
+]
+"""
+        let children: Vec<LinkedSubInput> = [
+            LinkedSubInput { body: std.bytes.of_str(child1), traffic_left_suffix: "" },
+            LinkedSubInput { body: std.bytes.of_str("[{"), traffic_left_suffix: "" },
+            LinkedSubInput { body: std.bytes.of_str(child2), traffic_left_suffix: "" },
+        ]
+        let (out, changed) = merge_linked_bodies_with_spec(primary, children.view_of(), sp, empty.view_of(), empty.view_of())
+        assert changed
+        let .Arr(items) = codec.json_parse(out.view_of())? else { assert false; return () }
+        assert items.len() == 6u64
+        // Tag reservations are per primary config; each chain must follow its own rename.
+        let first = codec.json_stringify_str(items[0])
+        assert first.contains("\"tag\":\"proxy-2\"")
+        assert first.contains("\"tag\":\"proxy-5\"")
+        assert first.contains("\"proxySettings\":{\"tag\":\"proxy-5\"}")
+        assert codec.json_stringify_str(items[1]).contains("\"proxySettings\":{\"tag\":\"proxy-2\"}")
+        // Child 1 takes (2), then explicitly reserves (3). The primary already owns (4).
+        assert codec.json_stringify_str(items[2]).contains("\"remarks\":\"A (2)\"")
+        assert codec.json_stringify_str(items[3]).contains("\"remarks\":\"A (3)\"")
+        assert codec.json_stringify_str(items[4]).contains("\"remarks\":\"A (5)\"")
+        assert codec.json_stringify_str(items[5]).contains("\"remarks\":\"A (2) (2)\"")
+    }
+}
+
+test "linked_subs_suffix_cap_preserves_existing_name" {
+    provide { std.sys.Host } {
+        let names = netutil.secure_map_new<u16>()
+        names.insert("A", 9_999u16)
+        assert make_unique("A", .Name, mut names) == "A (9999)"
+        assert make_unique("A", .Name, mut names) == "A (10000)"
+        assert make_unique("A (10000)", .Name, mut names) == "A (10000) (2)"
+        // The legacy cap reuses (10000), but must not reset its own suffix counter.
+        assert make_unique("A", .Name, mut names) == "A (10000)"
+        assert make_unique("A (10000)", .Name, mut names) == "A (10000) (3)"
+    }
+}
+
 test "linked_subs_singbox_detour_rewrite_and_positions" {
     provide { std.sys.Host } {
         let sp = enabled_linked_spec()

@@ -34,41 +34,35 @@ pub fn is_format_enabled_for_linked(kind: CoreKind, spec: injector.LinkedSubsSpe
     }
 }
 
-priv fn make_unique_name(base: str, mut used: std.SecureMap<str, bool>) -> str {
-    if used.get_view(base).is_none() {
-        used.insert(base.clone(), true)
-        return base.clone()
-    }
-    let n: u64 = 2u64
-    loop {
-        let cand = "$base ($n)"
-        if used.get_view(cand).is_none() {
-            used.insert(cand.clone(), true)
-            return cand
-        }
-        n += 1u64
-        if n > 10_000u64 {
-            return cand
-        }
-    }
+priv enum SuffixStyle {
+    Name,
+    Tag,
 }
 
-priv fn make_unique_tag(base: str, mut used: std.SecureMap<str, bool>) -> str {
-    if used.get_view(base).is_none() {
-        used.insert(base.clone(), true)
+priv const FIRST_SUFFIX: u16 = 2u16
+priv const LAST_SUFFIX: u16 = 10_000u16
+
+// Each merge only adds reservations. Once a suffix is taken it can never
+// become free, but an explicit name can still occupy the next candidate.
+priv fn make_unique(base: str, style: SuffixStyle, mut used: std.SecureMap<str, u16>) -> str {
+    let .Some(idx) = used.index_of_str_opt(base) else {
+        used.insert(base.clone(), FIRST_SUFFIX)
         return base.clone()
     }
-    let n: u64 = 2u64
+    let n = used.values_view()[idx]
     loop {
-        let cand = "$base-$n"
-        if used.get_view(cand).is_none() {
-            used.insert(cand.clone(), true)
+        let cand = match style {
+            .Name => "$base ($n)",
+            .Tag => "$base-$n",
+        }
+        if n == LAST_SUFFIX || !used.contains_str(cand) {
+            // Preserve the legacy fallback at 10,000, even if already taken.
+            let next = if n == LAST_SUFFIX { n } else { n + 1u16 }
+            used.with_value_mut(idx) { mut cursor => cursor = next }
+            let _ = used.ensure_str(cand, FIRST_SUFFIX)
             return cand
         }
-        n += 1u64
-        if n > 10_000u64 {
-            return cand
-        }
+        n += 1u16
     }
 }
 
@@ -469,14 +463,14 @@ pub fn merge_xray_linked_with_spec(
                         match move obs_taken {
                             .Some(ov) => match move ov {
                                 .Arr(obs) => {
-                                    let main_tags: std.SecureMap<str, bool> = netutil.secure_map_new<bool>()
+                                    let main_tags: std.SecureMap<str, u16> = netutil.secure_map_new<u16>()
                                     let main_sigs: std.SecureMap<str, bool> = netutil.secure_map_new<bool>()
                                     for mo in obs {
                                         main_sigs.insert(codec.json_stringify_str(mo), true)
                                         if mo is .Obj(mofs) {
                                             if codec.json_obj_get_str(mofs.view_of(), "tag") is .Some(t) {
                                                 if !t.is_empty() {
-                                                    main_tags.insert(t, true)
+                                                    main_tags.insert(t, FIRST_SUFFIX)
                                                 }
                                             }
                                         }
@@ -492,7 +486,7 @@ pub fn merge_xray_linked_with_spec(
                                                 let mfs = eofs.clone()
                                                 let etag = codec.json_obj_get_str(mfs.view_of(), "tag") ?? ""
                                                 if !etag.is_empty() {
-                                                    let uniq = make_unique_tag(etag, mut main_tags)
+                                                    let uniq = make_unique(etag, .Tag, mut main_tags)
                                                     if uniq != etag {
                                                         cfg_rename.insert(etag, uniq.clone())
                                                         codec.json_obj_set(mut mfs, "tag", codec.JsonVal.Str(uniq))
@@ -532,11 +526,11 @@ pub fn merge_xray_linked_with_spec(
 
     // Step 2: append/insert full linked host configs into the Xray JSON array.
     if spec.xray_hosts {
-        let used_remarks: std.SecureMap<str, bool> = netutil.secure_map_new<bool>()
+        let used_remarks: std.SecureMap<str, u16> = netutil.secure_map_new<u16>()
         for item in arr {
             if item is .Obj(fs) {
                 if codec.json_obj_get_str(fs.view_of(), "remarks") is .Some(rem) {
-                    used_remarks.insert(rem, true)
+                    used_remarks.insert(rem, FIRST_SUFFIX)
                 }
             }
         }
@@ -563,7 +557,7 @@ pub fn merge_xray_linked_with_spec(
                                 } else {
                                     rem
                                 }
-                                let uniq = make_unique_name(base_rem, mut used_remarks)
+                                let uniq = make_unique(base_rem, .Name, mut used_remarks)
                                 codec.json_obj_set(mut mfs, "remarks", codec.JsonVal.Str(uniq))
                             }
                             linked_hosts.push(codec.JsonVal.Obj(mfs))
@@ -588,7 +582,7 @@ pub fn merge_xray_linked_with_spec(
                             } else {
                                 rem
                             }
-                            let uniq = make_unique_name(base_rem, mut used_remarks)
+                            let uniq = make_unique(base_rem, .Name, mut used_remarks)
                             codec.json_obj_set(mut mfs, "remarks", codec.JsonVal.Str(uniq))
                         }
                         linked_hosts.push(codec.JsonVal.Obj(mfs))
@@ -608,14 +602,14 @@ pub fn merge_xray_linked_with_spec(
 
 priv fn reserve_mihomo_existing_names(
     fields: [codec.JsonField],
-    mut used_names: std.SecureMap<str, bool>,
+    mut used_names: std.SecureMap<str, u16>,
 ) {
     // Built-in Clash/Mihomo keywords must never be collided with
-    used_names.insert("DIRECT", true)
-    used_names.insert("REJECT", true)
-    used_names.insert("PASS", true)
-    used_names.insert("GLOBAL", true)
-    used_names.insert("COMPATIBLE", true)
+    used_names.insert("DIRECT", FIRST_SUFFIX)
+    used_names.insert("REJECT", FIRST_SUFFIX)
+    used_names.insert("PASS", FIRST_SUFFIX)
+    used_names.insert("GLOBAL", FIRST_SUFFIX)
+    used_names.insert("COMPATIBLE", FIRST_SUFFIX)
 
     // Reserve existing proxy-group names
     if codec.json_obj_get(fields, "proxy-groups") is .Some(.Arr(garr)) {
@@ -623,7 +617,7 @@ priv fn reserve_mihomo_existing_names(
             if g is .Obj(gfs) {
                 if codec.json_obj_get_str(gfs.view_of(), "name") is .Some(gn) {
                     if !gn.is_empty() {
-                        used_names.insert(gn, true)
+                        used_names.insert(gn, FIRST_SUFFIX)
                     }
                 }
             }
@@ -641,7 +635,7 @@ priv fn reserve_mihomo_existing_names(
                             if p is .Obj(ppfs) {
                                 if codec.json_obj_get_str(ppfs.view_of(), "name") is .Some(pn) {
                                     if !pn.is_empty() {
-                                        used_names.insert(pn, true)
+                                        used_names.insert(pn, FIRST_SUFFIX)
                                     }
                                 }
                             }
@@ -715,13 +709,13 @@ pub fn merge_mihomo_linked_with_spec(
         .None => [],
     }
     let primary_names: std.SecureMap<str, bool> = netutil.secure_map_new<bool>()
-    let used_names: std.SecureMap<str, bool> = netutil.secure_map_new<bool>()
+    let used_names: std.SecureMap<str, u16> = netutil.secure_map_new<u16>()
     let primary_proxy_count = proxies.len()
     for p in proxies {
         if p is .Obj(pfs) {
             if codec.json_obj_get_str(pfs.view_of(), "name") is .Some(nm) {
                 primary_names.insert(nm.clone(), true)
-                used_names.insert(nm, true)
+                used_names.insert(nm, FIRST_SUFFIX)
             }
         }
     }
@@ -753,7 +747,7 @@ pub fn merge_mihomo_linked_with_spec(
                     } else {
                         raw_name.clone()
                     }
-                    let uniq = make_unique_name(base_name, mut used_names)
+                    let uniq = make_unique(base_name, .Name, mut used_names)
                     if uniq != raw_name {
                         child_rename.insert(raw_name, uniq.clone())
                     }
@@ -991,13 +985,13 @@ pub fn merge_singbox_linked_with_spec(
         .None => [],
     }
     let primary_node_tags: std.SecureMap<str, bool> = netutil.secure_map_new<bool>()
-    let used_tags: std.SecureMap<str, bool> = netutil.secure_map_new<bool>()
+    let used_tags: std.SecureMap<str, u16> = netutil.secure_map_new<u16>()
     for o in outbounds {
         if o is .Obj(ofs) {
             let tag = codec.json_obj_get_str(ofs.view_of(), "tag") ?? ""
             let otype = codec.json_obj_get_str(ofs.view_of(), "type") ?? ""
             if !tag.is_empty() {
-                used_tags.insert(tag.clone(), true)
+                used_tags.insert(tag.clone(), FIRST_SUFFIX)
                 if !is_singbox_meta_outbound(otype) {
                     primary_node_tags.insert(tag, true)
                 }
@@ -1033,7 +1027,7 @@ pub fn merge_singbox_linked_with_spec(
                             } else {
                                 raw_tag.clone()
                             }
-                            let uniq = make_unique_name(base_tag, mut used_tags)
+                            let uniq = make_unique(base_tag, .Name, mut used_tags)
                             if uniq != raw_tag {
                                 child_rename.insert(raw_tag, uniq.clone())
                             }
