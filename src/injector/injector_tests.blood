@@ -213,6 +213,35 @@ priv fn test_injector_cfg(injectors_file: str) -> config.Config {
     }
 }
 
+test "empty_injectors_file_can_reload_a_builtin_checker" {
+    provide { std.sys.MemFs } {
+        let unconfigured = InjectorStore.new(test_injector_cfg(""))?
+        defer InjectorStore.close(move unconfigured)
+        assert !unconfigured.has_file
+
+        let path = "injectors.yaml"
+        std.sys.Fs.write(path, std.bytes.of_str(""))?
+        let store = InjectorStore.new(test_injector_cfg(path))?
+        defer InjectorStore.close(move store)
+        let shared = store.share()
+        defer InjectorStore.release(move shared)
+        assert shared.has_file
+
+        let t0 = 10_000_000_000u64
+        let initial = shared.get_spec_shared(t0)
+        defer std.sync.Shared.release(move initial)
+        let had_builtin = std.sync.Shared.with(initial) { s => s.has_builtin_checker }
+        assert !had_builtin
+
+        let yml = "sources:\n  local:\n    type: static_uris\n    checker: builtin\n    uris: []\n"
+        std.sys.Fs.write(path, std.bytes.of_str(yml))?
+        let next = shared.get_spec_shared(t0 + SPEC_RELOAD_INTERVAL_NS)
+        defer std.sync.Shared.release(move next)
+        let has_builtin = std.sync.Shared.with(next) { s => s.has_builtin_checker }
+        assert has_builtin
+    }
+}
+
 test "spec_stat_guard_and_watched_paths" {
     provide { std.sys.Host } {
         let base_dir = "/tmp/pulse_spec_stat_test_${std.sys.Clock.now()}"
