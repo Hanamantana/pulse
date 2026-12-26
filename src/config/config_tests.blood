@@ -1,34 +1,5 @@
 namespace config;
 
-priv layer MapEnv(entries: Vec<(str, str)>): std.sys.Env {
-    fn var(name: str) -> Option<str> {
-        for pair in entries {
-            if pair.0 == name {
-                return .Some(pair.1.clone())
-            }
-        }
-        .None
-    }
-    fn var_bytes(_name: str) -> Option<std.bytes.Bytes> {
-        .None
-    }
-    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> {
-        []
-    }
-    fn arg(_i: u64) -> Option<str> {
-        .None
-    }
-    fn arg0_bytes() -> Option<std.bytes.Bytes> {
-        .None
-    }
-    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> {
-        .None
-    }
-    fn hostname() -> str fails { std.sys.IoError } {
-        "localhost"
-    }
-}
-
 test "parse_bool_values" {
     assert parse_bool("true", false)
     assert parse_bool("TRUE", false)
@@ -50,39 +21,27 @@ test "config_from_env_info_enabled" {
         (" WaRn ", false), ("ERROR", false),
     ]
     for pair in cases {
-        let entries: Vec<(str, str)> = [
-            ("REMNAWAVE_URL", "http://127.0.0.1"),
-            ("LOG_LEVEL", pair.0.clone()),
-        ]
-        provide { MapEnv(entries) } {
-            let cfg = Config.from_env() catch { _ => { assert false; return () } }
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("REMNAWAVE_URL", "http://127.0.0.1")
+            std.sys.Env.Test.set("LOG_LEVEL", pair.0)
+            let cfg = Config.from_env()?
             assert cfg.info_enabled() == pair.1
         }
     }
 }
 
 test "config_from_env_merge_linked_subs" {
-    let base: Vec<(str, str)> = [("REMNAWAVE_URL", "https://panel.example.com")]
-    provide { MapEnv(base) } {
-        let cfg = Config.from_env() catch { _ => { assert false; return () } }
-        assert !cfg.merge_linked_subs
-    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("REMNAWAVE_URL", "https://panel.example.com")
+        let base = Config.from_env()?
+        assert !base.merge_linked_subs
 
-    let disabled: Vec<(str, str)> = [
-        ("REMNAWAVE_URL", "https://panel.example.com"),
-        ("MERGE_LINKED_SUBS", "false"),
-    ]
-    provide { MapEnv(disabled) } {
-        let cfg = Config.from_env() catch { _ => { assert false; return () } }
-        assert !cfg.merge_linked_subs
-    }
+        std.sys.Env.Test.set("MERGE_LINKED_SUBS", "false")
+        let disabled = Config.from_env()?
+        assert !disabled.merge_linked_subs
 
-    let enabled: Vec<(str, str)> = [
-        ("REMNAWAVE_URL", "https://panel.example.com"),
-        ("MERGE_LINKED_SUBS", "true"),
-    ]
-    provide { MapEnv(enabled) } {
-        let cfg = Config.from_env() catch { _ => { assert false; return () } }
-        assert cfg.merge_linked_subs
+        std.sys.Env.Test.set("MERGE_LINKED_SUBS", "true")
+        let enabled = Config.from_env()?
+        assert enabled.merge_linked_subs
     }
 }

@@ -242,14 +242,14 @@ test "empty_injectors_file_can_reload_a_builtin_checker" {
     }
 }
 
+@tag("good")
 test "spec_stat_guard_and_watched_paths" {
     provide { std.sys.Host } {
-        let base_dir = "/tmp/pulse_spec_stat_test_${std.sys.Clock.now()}"
-        std.sys.Fs.make_dir_all(base_dir)?
-        defer { std.sys.Fs.remove_tree(base_dir) catch { _ => () } }
-        let feed_path = "${base_dir}/feed.txt"
-        let feed_tmp = "${base_dir}/feed.txt.tmp"
-        let yaml_path = "${base_dir}/injectors.yaml"
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let feed_path = dir.join("feed.txt")?
+        let feed_tmp = dir.join("feed.txt.tmp")?
+        let yaml_path = dir.join("injectors.yaml")?
 
         let feed_v1 = "trojan://pw1@10.1.1.1:443?sni=a.example.com#A\n"
         std.sys.Fs.write(feed_path, std.bytes.of_str(feed_v1))?
@@ -281,9 +281,11 @@ test "spec_stat_guard_and_watched_paths" {
         assert n1 == 1u64
         std.sync.Shared.release(move sh1)
 
-        // Atomic rename with same-size content changes inode/ctime and must invalidate the stat guard
+        // Same size and mtime: only inode/ctime can invalidate the old stamp.
         let feed_same_len = "trojan://pw9@10.9.9.9:443?sni=z.example.com#Z\n"
         std.sys.Fs.write(feed_tmp, std.bytes.of_str(feed_same_len))?
+        let mtime = std.sys.Fs.stat(feed_path)?.modified
+        std.sys.Fs.set_times(feed_tmp, .Omit, .At { value: mtime })?
         std.sys.Fs.rename(feed_tmp, feed_path)?
         assert !stamps_unchanged(stamps.view_of())
 
