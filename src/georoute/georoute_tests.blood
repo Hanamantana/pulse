@@ -15,6 +15,58 @@ test "routing_header_parse_both_happ_and_incy" {
     assert netutil.is_happ_only_header("routing", happ)
 }
 
+test "xray_geo_files_ignore_unsupported_fields_and_values" {
+    let urls = GeoUrls { geosite_url: "https://example.com/site", geoip_url: "https://example.com/ip" }
+    let doc = """
+[{
+  "remarks": "geosite:ignored",
+  "outbounds": [{"ip": ["geoip:ignored"]}],
+  "routing": {"rules": [
+    {"domain": ["geoip:x", "full:geosite:x"], "ip": ["geosite:x"], "source": ["geoip:x"]},
+    {"domain": "geosite:x", "ip": "geoip:x"}
+  ]},
+  "dns": {"servers": ["geosite:x", {"domains": ["geoip:x"], "expectIPs": ["geosite:x"], "ip": ["geoip:x"]}]}
+}]
+"""
+    let root = codec.json_parse(std.bytes.of_str(doc).view_of())?
+    let (site, ip) = xray_geo_file_needs(root, urls)
+    assert !site
+    assert !ip
+}
+
+test "xray_geo_files_distinguish_site_and_ip" {
+    let urls = GeoUrls { geosite_url: "https://example.com/site", geoip_url: "https://example.com/ip" }
+    let routing = "[{}, {\"routing\":{\"rules\":[{\"domain\":[\"plain.net\",\"GeoSite:news\"]}]}}]"
+    let dns = "[{\"dns\":{\"servers\":[\"1.1.1.1\",{\"expectIPs\":[\"gEoIP:private\"]}]}}]"
+    let (site, no_ip) = xray_geo_file_needs(codec.json_parse(std.bytes.of_str(routing).view_of())?, urls)
+    assert site
+    assert !no_ip
+    let (no_site, ip) = xray_geo_file_needs(codec.json_parse(std.bytes.of_str(dns).view_of())?, urls)
+    assert !no_site
+    assert ip
+}
+
+test "xray_geo_files_collect_across_profiles_only_for_configured_urls" {
+    let urls = GeoUrls { geosite_url: "https://example.com/site", geoip_url: "https://example.com/ip" }
+    let doc = """
+[
+  {"routing": {"rules": [{"ip": ["geoip:private"]}]}},
+  null,
+  {"dns": {"servers": [{"domains": ["geosite:news"]}]}}
+]
+"""
+    let root = codec.json_parse(std.bytes.of_str(doc).view_of())?
+    let (site, ip) = xray_geo_file_needs(root, urls)
+    assert site
+    assert ip
+    let (site_only, no_ip) = xray_geo_file_needs(root, GeoUrls { geosite_url: urls.geosite_url, geoip_url: "" })
+    assert site_only
+    assert !no_ip
+    let (no_site, ip_only) = xray_geo_file_needs(root, GeoUrls { geosite_url: "", geoip_url: urls.geoip_url })
+    assert !no_site
+    assert ip_only
+}
+
 priv fn make_test_geosite_dat() -> Vec<u8> {
     // Domain { type = 2 (domain), value = "example.org" }
     // field 1 (varint): 0x08 0x02

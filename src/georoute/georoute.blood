@@ -575,6 +575,27 @@ priv fn profile_needs_geo(prof: codec.JsonVal, has_site: bool, has_ip: bool) -> 
     false
 }
 
+pub fn xray_geo_file_needs(root: codec.JsonVal, urls: GeoUrls) -> (bool, bool) {
+    let check_site = !urls.geosite_url.is_empty()
+    let check_ip = !urls.geoip_url.is_empty()
+    let .Arr(profiles) = root else {
+        return (check_site && profile_needs_geo(root, true, false),
+                check_ip && profile_needs_geo(root, false, true))
+    }
+    let need_site = false
+    let need_ip = false
+    for profile in profiles {
+        if check_site && !need_site {
+            need_site = profile_needs_geo(profile, true, false)
+        }
+        if check_ip && !need_ip {
+            need_ip = profile_needs_geo(profile, false, true)
+        }
+        if (!check_site || need_site) && (!check_ip || need_ip) { break }
+    }
+    (need_site, need_ip)
+}
+
 priv fn expand_geo_list(
     items: [codec.JsonVal],
     prefix: str,
