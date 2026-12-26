@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Wait for an already-started local Pulse, without a fixed startup delay.
+set -eu
+
+port=${1-4000}
+if (( $# > 1 )) || [[ ! $port =~ ^[1-9][0-9]{0,4}$ ]] || (( port > 65535 )); then
+    echo 'usage: scripts/wait-healthz [port]' >&2
+    exit 2
+fi
+
+url="http://127.0.0.1:$port/healthz"
+deadline=$((SECONDS + 5))
+pause=0.01
+while (( SECONDS < deadline )); do
+    if reply=$(curl -q --noproxy '*' -s --max-time 0.5 --max-filesize 1024 -w ':%{http_code}' "$url"); then
+        if [[ $reply == '{"status":"ok"}:200' ]]; then
+            echo '{"status":"ok"}'
+            exit 0
+        fi
+        echo "Unexpected Pulse health response from $url (HTTP ${reply##*:})" >&2
+        exit 1
+    else
+        rc=$?
+        # Connection refused while starting up, or an attempt timed out.
+        if (( rc != 7 && rc != 28 )); then
+            echo "curl failed for $url (exit $rc)" >&2
+            exit "$rc"
+        fi
+    fi
+    sleep "$pause"
+    pause=0.1
+done
+echo "Timed out waiting for $url" >&2
+exit 1
