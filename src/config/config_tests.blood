@@ -44,6 +44,23 @@ test "parse_bool_values" {
     assert !parse_bool("invalid", false)
 }
 
+test "config_from_env_info_enabled" {
+    let cases: Vec<(str, bool)> = [
+        ("", true), ("debug", true), ("info", true), ("unknown", true),
+        (" WaRn ", false), ("ERROR", false),
+    ]
+    for pair in cases {
+        let entries: Vec<(str, str)> = [
+            ("REMNAWAVE_URL", "http://127.0.0.1"),
+            ("LOG_LEVEL", pair.0.clone()),
+        ]
+        provide { MapEnv(entries) } {
+            let cfg = Config.from_env() catch { _ => { assert false; return () } }
+            assert cfg.info_enabled() == pair.1
+        }
+    }
+}
+
 test "config_from_env_merge_linked_subs" {
     let base: Vec<(str, str)> = [("REMNAWAVE_URL", "https://panel.example.com")]
     provide { MapEnv(base) } {

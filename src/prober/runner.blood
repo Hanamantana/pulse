@@ -210,6 +210,7 @@ priv fn mix_fp_str(h: u64, s: str) -> u64 {
 /// Hot-reloads topology automatically when `injectors.yaml` or upstream feeds change.
 pub fn run_prober_loop(
     xray_bin: str,
+    info_enabled: bool,
     move istore: injector.InjectorStore,
     move stop_sh: std.sync.Shared<std.sync.WaitFlag>,
 ) needs { std.tasks.Tasks, http.Client, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Stdio } {
@@ -240,7 +241,9 @@ pub fn run_prober_loop(
             std.sync.Shared.release(move sp_sh)
             if proc.port > 0u16 {
                 proc.stop()
-                log_prober_info("prober_xray_stop", "no builtin checker sources active")
+                if info_enabled {
+                    log_prober_info("prober_xray_stop", "no builtin checker sources active")
+                }
             }
             has_cached_targets = false
             cached_raw_fp = 0u64
@@ -352,10 +355,12 @@ pub fn run_prober_loop(
                 std.Result.Ok(port) => {
                     fail_backoff_until_ns = 0u64
                     last_failed_topo_hash = 0u64
-                    log_prober_info(
-                        "prober_xray_start",
-                        "port=${port} targets=${cached_targets.len()} bin=${xray_bin}",
-                    )
+                    if info_enabled {
+                        log_prober_info(
+                            "prober_xray_start",
+                            "port=${port} targets=${cached_targets.len()} bin=${xray_bin}",
+                        )
+                    }
                     scheds = []
                 },
                 std.Result.Err(e) => {
@@ -419,7 +424,7 @@ pub fn run_prober_loop(
                 }
             }
 
-            let round_t0 = std.sys.Clock.now()
+            let round_t0 = if info_enabled { std.sys.Clock.now() } else { 0u64 }
             let outs = probe_source_targets(
                 move src_targets,
                 src.builtin_check,
@@ -478,7 +483,6 @@ pub fn run_prober_loop(
             let nodes_total = raw_payload.xray_outbounds.len()
             let nodes_up = keep_indices.len()
             let round_done_ns = std.sys.Clock.now()
-            let dur_ms = if round_done_ns > round_t0 { (round_done_ns - round_t0) / 1_000_000u64 } else { 0u64 }
 
             let result = injector.ProbeSourceResult {
                 source_name: src.name.clone(),
@@ -494,10 +498,13 @@ pub fn run_prober_loop(
             istore.set_probe_result(move result)
             set_last_probe_ns(mut scheds, src.name, round_done_ns)
 
-            log_prober_info(
-                "prober_round",
-                "source=${src.name} total=${nodes_total} up=${nodes_up} min_ms=${min_ms} p50_ms=${p50_ms} dur_ms=${dur_ms}",
-            )
+            if info_enabled {
+                let dur_ms = if round_done_ns > round_t0 { (round_done_ns - round_t0) / 1_000_000u64 } else { 0u64 }
+                log_prober_info(
+                    "prober_round",
+                    "source=${src.name} total=${nodes_total} up=${nodes_up} min_ms=${min_ms} p50_ms=${p50_ms} dur_ms=${dur_ms}",
+                )
+            }
 
             if iv_ns < min_wait_ns {
                 min_wait_ns = iv_ns
