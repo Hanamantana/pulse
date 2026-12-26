@@ -141,6 +141,19 @@ pub fn find_header_ci(headers: [(str, str)], name: str) -> str {
     ""
 }
 
+priv fn needs_xray_template(
+    mount: injector.HostMountSpec,
+    action: injector.TrustAction,
+    payload: Option<injector.SourcePayload>,
+) -> bool {
+    if !(mount.mode is .Append) || mount.xray.template_host.is_empty() || !(action is .UseSource(_)) {
+        return false
+    }
+    match payload {
+        .Some(p) => p.xray_outbounds.len() > 0u64,
+        .None => false,
+    }
+}
 
 pub fn deliver_subscription(
     cfg: config.Config,
@@ -455,7 +468,7 @@ pub fn deliver_subscription(
                             }
                             match kind {
                                 .Xray => {
-                                    let host_tpl = if (h.mode is .Append) && !h.xray.template_host.is_empty() {
+                                    let host_tpl = if needs_xray_template(h, act, payload_opt) {
                                         pcache.get_host_template(cfg, h.xray.template_host, now_ns)
                                     } else {
                                         panel.HostTemplateInfo { template: .None, remark: "" }
