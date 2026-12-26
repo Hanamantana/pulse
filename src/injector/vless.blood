@@ -168,7 +168,7 @@ priv fn parse_vless_after_scheme(rest: str, tag: str) -> Option<VlessNode> {
 }
 
 
-pub fn node_matches_filters(node: VlessNode, excluded_transports: [str], allowed_subnets: [netutil.Cidr]) -> bool {
+priv fn node_matches_filters(node: VlessNode, excluded_transports: [str], allowed_subnets: [netutil.Cidr]) -> bool {
     for ex in excluded_transports {
         if netutil.ascii_eq_ignore_case(node.network, ex) {
             return false
@@ -435,7 +435,7 @@ pub fn load_allowed_subnets(path: str) -> Vec<netutil.Cidr> needs { std.sys.Fs }
     if path.is_empty() {
         return []
     }
-    let text = std.sys.Fs.read_text(path) catch { _ => return [] }
+    let text = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return [] }
     let out: Vec<netutil.Cidr> = []
     for line in text.lines() {
         let t = line.trim()

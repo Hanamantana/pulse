@@ -210,7 +210,7 @@ pub fn rewrite_outbound_for_probe(
     let parsed_val: codec.JsonVal = match val {
         .Raw(s) => {
             let bs = std.bytes.of_str(s)
-            codec.json_parse(bs.view_of()) catch { _ => return .None }
+            codec.json_parse(bs.view_of()) catch { codec.JsonParseError { .. } => return .None }
         },
         .Obj(fs) => codec.JsonVal.Obj(fs.clone()),
         _ => return .None,
@@ -219,7 +219,7 @@ pub fn rewrite_outbound_for_probe(
         return .None
     }
     let orig_tag = codec.json_obj_get_str(fs.view_of(), "tag") ?? probe_user.clone()
-    let address = extract_outbound_address(fs.view_of(), orig_tag.clone())
+    let address = extract_outbound_address(fs.view_of(), orig_tag)
     if is_plaintext_public_vless_or_trojan(fs.view_of(), address) {
         return .None
     }

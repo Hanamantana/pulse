@@ -2,7 +2,7 @@ namespace netutil;
 
 pub fn secure_map_new<V>() -> std.SecureMap<str, V> needs { std.sys.Random } {
     std.SecureMap.new<str, V>() catch {
-        _ => std.SecureMap.with_key<str, V>(std.crypto.SipKey.from_bytes([
+        std.sys.IoError { .. } => std.SecureMap.with_key<str, V>(std.crypto.SipKey.from_bytes([
             0x9eu8, 0x37u8, 0x79u8, 0xb9u8, 0x7fu8, 0x4au8, 0x7cu8, 0x15u8,
             0xbfu8, 0x58u8, 0x47u8, 0x6du8, 0x1cu8, 0xe4u8, 0xe5u8, 0xb9u8,
         ]))
@@ -71,15 +71,13 @@ pub fn contains_ascii_ci(haystack: str, needle: str) -> bool {
         if hc != first {
             continue
         }
-        let ok = true
-        for j in 1u64..nlen {
+        let ok = for j in 1u64..nlen {
             let a = if hb[i + j] >= 'A' && hb[i + j] <= 'Z' { hb[i + j] + 32u8 } else { hb[i + j] }
             let b = if nb[j] >= 'A' && nb[j] <= 'Z' { nb[j] + 32u8 } else { nb[j] }
             if a != b {
-                ok = false
-                break
+                break false
             }
-        }
+        } else { true }
         if ok {
             return true
         }
@@ -458,7 +456,7 @@ pub fn format_ip(ip: IpAddr) -> str {
             b.push_u64(((v >> 8u32) & 0xffu32).to_u64())
             b.push_byte('.')
             b.push_u64((v & 0xffu32).to_u64())
-            b.to_str() catch { std.Malformed { .. } => "" }
+            b.to_str() ?? ""
         },
         .V6(v) => {
             let b = std.bytes.Bytes.with_capacity(40u64)
@@ -469,7 +467,7 @@ pub fn format_ip(ip: IpAddr) -> str {
                 let word = (v[i * 2u64].to_u64() << 8u64) | v[i * 2u64 + 1u64].to_u64()
                 b.push_hex(word, 1u64, std.enc.Case.Lower)
             }
-            b.to_str() catch { std.Malformed { .. } => "" }
+            b.to_str() ?? ""
         },
     }
 }

@@ -265,7 +265,7 @@ test "spec_stat_guard_and_watched_paths" {
 
         // Verify InjectorStore.get_spec_shared reuses cached spec when unchanged
         // and reloads after 5s when referenced local uri_feed file changes
-        let store = InjectorStore.new(test_injector_cfg(yaml_path.clone()))?
+        let store = InjectorStore.new(test_injector_cfg(yaml_path))?
         defer InjectorStore.close(move store)
         let t0: u64 = 10_000_000_000u64
         let sh1 = store.get_spec_shared(t0)
@@ -383,13 +383,13 @@ test "probe_results_shared_prune_and_fingerprint" {
         // Short-circuit prune when all active
         let both: Vec<str> = ["s1", "s2"]
         store.prune_probe_results(both.view_of())
-        let m_both = store.snapshot_probe_metrics()
+        let m_both = snapshot_probe_metrics_from(store.probe_results)
         assert m_both.len() == 2u64
 
         // Prune s2
         let only_s1: Vec<str> = ["s1"]
         store.prune_probe_results(only_s1.view_of())
-        let m_one = store.snapshot_probe_metrics()
+        let m_one = snapshot_probe_metrics_from(store.probe_results)
         assert m_one.len() == 1u64
         assert m_one[0u64].source_name == "s1"
         assert m_one[0u64].min_ms == 42u64

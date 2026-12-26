@@ -47,13 +47,13 @@ pub fn parse_proxy_url(raw: str) -> ProxyEndpoint fails { ProxyFetchError } {
     let at_opt: Option<u64> = try { .Some(auth_host.find("@")?) } catch { std.NotFound { .. } => .None }
     if at_opt is .Some(at_idx) {
         let abs = std.bytes.of_str(auth_host)
-        let userinfo = std.text.from_utf8_slice(abs.view_of()[0u64..at_idx]) catch { std.Malformed { .. } => "" }
-        hostport = std.text.from_utf8_slice(abs.view_of()[at_idx + 1u64..abs.len()]) catch { std.Malformed { .. } => "" }
+        let userinfo = std.text.from_utf8_slice(abs.view_of()[0u64..at_idx]) ?? ""
+        hostport = std.text.from_utf8_slice(abs.view_of()[at_idx + 1u64..abs.len()]) ?? ""
         let ci_opt: Option<u64> = try { .Some(userinfo.find(":")?) } catch { std.NotFound { .. } => .None }
         if ci_opt is .Some(ci) {
             let ubs = std.bytes.of_str(userinfo)
-            user = percent_decode(std.text.from_utf8_slice(ubs.view_of()[0u64..ci]) catch { std.Malformed { .. } => "" })
-            pass = percent_decode(std.text.from_utf8_slice(ubs.view_of()[ci + 1u64..ubs.len()]) catch { std.Malformed { .. } => "" })
+            user = percent_decode(std.text.from_utf8_slice(ubs.view_of()[0u64..ci]) ?? "")
+            pass = percent_decode(std.text.from_utf8_slice(ubs.view_of()[ci + 1u64..ubs.len()]) ?? "")
         } else {
             user = percent_decode(userinfo)
         }
@@ -72,7 +72,7 @@ pub fn parse_proxy_url(raw: str) -> ProxyEndpoint fails { ProxyFetchError } {
 }
 
 priv fn resolve_socket_addr(host: str, port: u16) -> std.sys.SocketAddr needs { std.sys.Dns } fails { ProxyFetchError } {
-    let direct_ip: Option<std.sys.IpAddr> = try { .Some(std.sys.IpAddr.parse(host)?) } catch { _ => .None }
+    let direct_ip: Option<std.sys.IpAddr> = (try std.sys.IpAddr.parse(host)).ok()
     if direct_ip is .Some(ip) {
         return match ip {
             std.sys.IpAddr.V4(v4) => std.sys.SocketAddr.V4 { ip: v4, port: port },
@@ -83,7 +83,7 @@ priv fn resolve_socket_addr(host: str, port: u16) -> std.sys.SocketAddr needs { 
         _ => fail ProxyFetchError { message: "DNS resolve failed for proxy host $host" }
     }
     for a in addrs {
-        let parsed: Option<std.sys.IpAddr> = try { .Some(std.sys.IpAddr.parse(a)?) } catch { _ => .None }
+        let parsed: Option<std.sys.IpAddr> = (try std.sys.IpAddr.parse(a)).ok()
         if parsed is .Some(ip) {
             return match ip {
                 std.sys.IpAddr.V4(v4) => std.sys.SocketAddr.V4 { ip: v4, port: port },

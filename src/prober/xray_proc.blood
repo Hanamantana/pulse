@@ -53,7 +53,7 @@ priv fn hex_nibble(n: u8) -> u8 {
 
 pub fn gen_random_secret() -> str needs { std.sys.Random } {
     let raw = std.sys.Random.bytes(16u64) catch {
-        _ => return "pulse-prober-fallback-secret"
+        std.os.Errno { .. } => return "pulse-prober-fallback-secret"
     }
     let out = std.bytes.Bytes.with_capacity(32u64)
     for b in raw {
@@ -89,7 +89,7 @@ pub fn XrayProc.is_alive(mut proc: XrayProc) -> bool needs { std.sys.Process } {
     match move prev {
         .None => false,
         .Some(c) => {
-            let exited: Option<std.sys.Exit> = c.try_wait() catch { _ => .Some(std.sys.Exit.Unknown) }
+            let exited: Option<std.sys.Exit> = c.try_wait() ?? .Some(std.sys.Exit.Unknown)
             if exited is .Some(_) {
                 c.abort()
                 proc.port = 0u16
@@ -138,7 +138,7 @@ pub fn parse_xray_major_version(version_out: str) -> u64 {
         return 26u64
     }
     let digits = std.text.from_utf8_slice(bs.view_of()[start..end]) catch { std.Malformed { .. } => return 26u64 }
-    std.num.parse_u64(digits) catch { _ => 26u64 }
+    std.num.parse_u64(digits) ?? 26u64
 }
 
 /// Runs `<bin> version` once to detect whether Xray 26+ flat outbound settings are required.
@@ -153,9 +153,9 @@ pub fn detect_xray_major_version(bin: str) -> u64 needs { std.sys.Process } {
         reset_sigpipe: true,
         detached: false,
     }
-    let child = std.sys.spawn_io(cmd, opts) catch { _ => return 26u64 }
+    let child = std.sys.spawn_io(cmd, opts) catch { std.sys.IoError { .. } => return 26u64 }
     let out_buf = std.bytes.Bytes.with_capacity(256u64)
-    let _ = child.read_stdout_within(mut out_buf, 1_500_000_000u64) catch { _ => 0u64 }
+    let _ = child.read_stdout_within(mut out_buf, 1_500_000_000u64) ?? 0u64
     child.abort()
     let s = out_buf.to_str() catch { std.Malformed { .. } => return 26u64 }
     parse_xray_major_version(s)
@@ -175,15 +175,15 @@ priv fn diagnose_xray_config_error(bin: str, cfg_json: str) -> str needs { std.s
         reset_sigpipe: true,
         detached: false,
     }
-    let child = std.sys.spawn_io(cmd, opts) catch { _ => return "" }
+    let child = std.sys.spawn_io(cmd, opts) catch { std.sys.IoError { .. } => return "" }
     let bs = std.bytes.of_str(cfg_json)
-    child.write_all(bs.view_of()) catch { _ => () }
+    child.write_all(bs.view_of()) ?? ()
     child.close_stdin()
     let err_buf = std.bytes.Bytes.with_capacity(1024u64)
-    let _ = child.read_stderr_within(mut err_buf, 1_500_000_000u64) catch { _ => 0u64 }
-    let _ = child.read_stdout_within(mut err_buf, 200_000_000u64) catch { _ => 0u64 }
+    let _ = child.read_stderr_within(mut err_buf, 1_500_000_000u64) ?? 0u64
+    let _ = child.read_stdout_within(mut err_buf, 200_000_000u64) ?? 0u64
     child.abort()
-    let s = err_buf.to_str() catch { std.Malformed { .. } => "" }
+    let s = err_buf.to_str() ?? ""
     let trimmed = s.trim()
     let fidx: Option<u64> = try { .Some(trimmed.find("Failed to start:")?) } catch { std.NotFound { .. } => .None }
     if fidx is .Some(fi) {
@@ -249,7 +249,7 @@ pub fn XrayProc.start(
             child.abort()
             fail ProberError { message: "prober stopped while starting xray" }
         }
-        let exited: Option<std.sys.Exit> = child.try_wait() catch { _ => .Some(std.sys.Exit.Unknown) }
+        let exited: Option<std.sys.Exit> = child.try_wait() ?? .Some(std.sys.Exit.Unknown)
         if exited is .Some(ex) {
             child.abort()
             let diag = diagnose_xray_config_error(bin, cfg_json)

@@ -20,7 +20,7 @@ test "linked_subs_merge_all_formats" {
         let (_, ch_off) = merge_linked_bodies_with_spec(p_xray.view_of(), linked_x.view_of(), sp_off, empty.view_of(), empty.view_of())
         assert !ch_off
 
-        let (mx, chx) = merge_linked_bodies_with_spec(p_xray.view_of(), linked_x.view_of(), sp.clone(), empty.view_of(), empty.view_of())
+        let (mx, chx) = merge_linked_bodies_with_spec(p_xray.view_of(), linked_x.view_of(), sp, empty.view_of(), empty.view_of())
         assert chx
         let mx_str = std.text.from_utf8_slice(mx.view_of())?
         assert mx_str.contains("Main (2)")
@@ -29,7 +29,7 @@ test "linked_subs_merge_all_formats" {
         let p_sb = std.bytes.of_str("{\"outbounds\":[{\"type\":\"selector\",\"tag\":\"proxy\",\"outbounds\":[\"node-1\",\"direct\"]},{\"type\":\"vless\",\"tag\":\"node-1\",\"server\":\"1.1.1.1\",\"server_port\":443},{\"type\":\"direct\",\"tag\":\"direct\"}]}")
         let c_sb = std.bytes.of_str("{\"outbounds\":[{\"type\":\"selector\",\"tag\":\"proxy\",\"outbounds\":[\"node-1\"]},{\"type\":\"vless\",\"tag\":\"node-1\",\"server\":\"2.2.2.2\",\"server_port\":443},{\"type\":\"direct\",\"tag\":\"direct\"}]}")
         let linked_sb: Vec<LinkedSubInput> = [LinkedSubInput { body: c_sb, traffic_left_suffix: "" }]
-        let (msb, chsb) = merge_linked_bodies_with_spec(p_sb.view_of(), linked_sb.view_of(), sp.clone(), empty.view_of(), empty.view_of())
+        let (msb, chsb) = merge_linked_bodies_with_spec(p_sb.view_of(), linked_sb.view_of(), sp, empty.view_of(), empty.view_of())
         assert chsb
         let msb_str = std.text.from_utf8_slice(msb.view_of())?
         assert msb_str.contains("node-1 (2)")
@@ -70,7 +70,7 @@ test "linked_subs_merge_mihomo_direct_fallback_and_inline_providers" {
         let l_doc = codec.json_parse(std.bytes.of_str("{\"proxies\":[{\"name\":\"n1\",\"type\":\"vless\"},{\"name\":\"n2\",\"type\":\"vless\",\"dialer-proxy\":\"n1\"},{\"name\":\"AUTO\",\"type\":\"vless\"},{\"name\":\"Reserve\",\"type\":\"vless\"}]}").view_of())?
         let ldocs: Vec<(codec.JsonVal, str)> = [(l_doc.clone(), " 12 GB")]
         let drops: Vec<str> = ["Reserve"]
-        let (m1, ch1) = merge_mihomo_linked_with_spec(move p_direct, ldocs.view_of(), sp.clone(), drops.view_of(), empty.view_of())
+        let (m1, ch1) = merge_mihomo_linked_with_spec(move p_direct, ldocs.view_of(), sp, drops.view_of(), empty.view_of())
         assert ch1
         let s1 = codec.json_stringify_str(m1)
         assert object_labels(m1, "proxies", "name") == ["n1", "Reserve", "n1 (2)", "n2", "AUTO (2)"]
@@ -95,7 +95,7 @@ test "linked_subs_merge_mihomo_direct_fallback_and_inline_providers" {
 
         // Fallback path: no group references primary proxies -> inserts into first select group
         let p_fb = codec.json_parse(std.bytes.of_str("{\"proxies\":[{\"name\":\"n1\",\"type\":\"vless\"}],\"proxy-groups\":[{\"name\":\"OTHER\",\"type\":\"url-test\",\"proxies\":[\"DIRECT\"]},{\"name\":\"MAIN\",\"type\":\"select\",\"proxies\":[\"DIRECT\"]}]}").view_of())?
-        let (m2, ch2) = merge_mihomo_linked_with_spec(move p_fb, ldocs.view_of(), sp.clone(), drops.view_of(), empty.view_of())
+        let (m2, ch2) = merge_mihomo_linked_with_spec(move p_fb, ldocs.view_of(), sp, drops.view_of(), empty.view_of())
         assert ch2
         let s2 = codec.json_stringify_str(m2)
         assert s2.contains("\"MAIN\",\"type\":\"select\",\"proxies\":[\"DIRECT\",\"n1 (2)\",\"n2\",\"AUTO\"]")
@@ -278,7 +278,7 @@ test "linked_subs_traffic_left_exclude_uri_and_yaml_validation" {
         assert !parsed_empty.linked_subs.configured
         assert !parsed_empty.linked_subs.enabled
 
-        let legacy_on = resolve_linked_subs_spec(parsed_empty.clone(), true)
+        let legacy_on = resolve_linked_subs_spec(parsed_empty, true)
         assert legacy_on.enabled
         assert !legacy_on.mihomo_inline_providers
         let legacy_off = resolve_linked_subs_spec(parsed_empty, false)
@@ -299,7 +299,7 @@ test "linked_subs_traffic_left_exclude_uri_and_yaml_validation" {
             let _ = injector.parse_injector_spec_bytes(std.bytes.of_str("linked_subs:\n  enabled: true\n  position: bogus\n").view_of())?
             false
         } catch {
-            _ => true
+            injector.InjectorError { .. } => true
         }
         assert bad_pos
 
@@ -307,7 +307,7 @@ test "linked_subs_traffic_left_exclude_uri_and_yaml_validation" {
             let _ = injector.parse_injector_spec_bytes(std.bytes.of_str("linked_subs:\n  enabled: true\n  exclude:\n    - sub: hw\n").view_of())?
             false
         } catch {
-            _ => true
+            injector.InjectorError { .. } => true
         }
         assert bad_excl
     }

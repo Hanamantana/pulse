@@ -95,7 +95,7 @@ pub fn render_prometheus_metrics(results: [injector.ProbeSourceMetrics]) -> str 
         }
     }
 
-    out.to_str() catch { std.Malformed { .. } => "" }
+    out.to_str() ?? ""
 }
 
 priv fn send_all_metrics(fd: std.os.Fd, buf: std.bytes.Bytes, deadline_ns: u64) needs { std.sys.Net, std.sys.Clock } {
@@ -126,7 +126,7 @@ priv fn handle_metrics_conn(
     move fd: std.os.Fd,
     probe_results: std.sync.Shared<std.sync.Mutex<Vec<injector.ProbeSourceResult>>>,
 ) needs { std.sys.Net, std.sys.Clock } {
-    std.sys.Net.set_nonblocking(fd, true) catch { _ => () }
+    std.sys.Net.set_nonblocking(fd, true) ?? ()
     let deadline = std.sys.Clock.now() + 500_000_000u64
     let rx = std.bytes.Bytes.with_capacity(512u64)
     while rx.len() < 2048u64 && std.sys.Clock.now() < deadline {
@@ -139,10 +139,9 @@ priv fn handle_metrics_conn(
             std.Result.Ok(n) => {
                 if n == 0u64 { break }
                 let rv = rx.view_of()
-                let has_nl = false
-                for b in rv {
-                    if b == '\n' { has_nl = true; break }
-                }
+                let has_nl = for b in rv {
+                    if b == '\n' { break true }
+                } else { false }
                 if has_nl { break }
             },
             std.Result.Err(e) => {
@@ -155,7 +154,7 @@ priv fn handle_metrics_conn(
         }
     }
 
-    let req_str = rx.to_str() catch { std.Malformed { .. } => "" }
+    let req_str = rx.to_str() ?? ""
     let is_metrics = req_str.starts_with("GET /metrics ") || req_str.starts_with("GET /metrics?")
 
     let resp = std.bytes.Bytes.with_capacity(1024u64)
@@ -210,7 +209,7 @@ pub fn run_metrics_server(
             return
         },
         std.Result.Ok(listener) => {
-            std.sys.Net.set_nonblocking(listener, true) catch { _ => () }
+            std.sys.Net.set_nonblocking(listener, true) ?? ()
             if info_enabled {
                 let url_s = "http://${listen_raw}/metrics"
                 std.sys.Stdio.eprintln("{\"level\":\"info\",\"event\":\"metrics_listen\",\"detail\":${std.json.encode(url_s)}}")

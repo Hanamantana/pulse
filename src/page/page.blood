@@ -70,7 +70,7 @@ pub fn PageTemplateCache.get(c: PageTemplateCache, path: str) -> str needs { std
         return cached
     }
 
-    let text = std.sys.Fs.read_text(path) catch { _ => return "" }
+    let text = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return "" }
     std.sync.Shared.with_mutex(c.inner) { mut entry =>
         entry = CachedTemplateEntry {
             path: path.clone(),
@@ -126,7 +126,7 @@ pub fn html_escape(s: str) -> str {
             out.push_byte(c)
         }
     }
-    out.to_str() catch { std.Malformed { .. } => "" }
+    out.to_str() ?? ""
 }
 
 priv fn escape_json_for_script(raw_json: str) -> str {
@@ -194,8 +194,7 @@ priv fn expand_template_vars(tpl: str, vars: [TplVar]) -> str {
                 j += 1u64
             }
             if found_close {
-                let matched = false
-                for v in vars {
+                let matched = for v in vars {
                     if match_tpl_key(hbs.view_of(), kstart, j, v.key) {
                         if i > lit_start {
                             out.push_bytes(hbs.view_of()[lit_start..i])
@@ -203,10 +202,9 @@ priv fn expand_template_vars(tpl: str, vars: [TplVar]) -> str {
                         out.push_str(v.val)
                         i = j + 2u64
                         lit_start = i
-                        matched = true
-                        break
+                        break true
                     }
-                }
+                } else { false }
                 if matched {
                     continue
                 }
@@ -249,31 +247,38 @@ pub fn format_bytes_human(n: u64) -> str {
 
 priv fn parse_u64_json(v: codec.JsonVal) -> u64 {
     match v {
-        .Num(s) => std.num.parse_u64(s) catch { _ => 0u64 },
-        .Str(s) => std.num.parse_u64(s.trim()) catch { _ => 0u64 },
+        .Num(s) => std.num.parse_u64(s) ?? 0u64,
+        .Str(s) => std.num.parse_u64(s.trim()) ?? 0u64,
         _ => 0u64,
     }
 }
 
-pub fn resolve_url_template(tpl: str, sub_url: str, crypt4: str, crypt3: str, incy1: str, username: str) -> str {
+priv struct PageLinks {
+    sub_url: str,
+    crypt4: str = "",
+    crypt3: str = "",
+    incy1: str = "",
+}
+
+priv fn resolve_url_template(tpl: str, links: PageLinks, username: str) -> str {
     if !tpl.contains("{{") {
         return tpl.clone()
     }
-    let b64_url = std.enc.base64_str(std.bytes.of_str(sub_url).view_of(), std.enc.Base64.Standard)
-    let enc_url = netutil.url_path_escape(sub_url)
-    let crypto_best = if !crypt4.is_empty() { crypt4.clone() } else { crypt3.clone() }
+    let b64_url = std.enc.base64_str(std.bytes.of_str(links.sub_url).view_of(), std.enc.Base64.Standard)
+    let enc_url = netutil.url_path_escape(links.sub_url)
+    let crypto_best = if !links.crypt4.is_empty() { links.crypt4.clone() } else { links.crypt3.clone() }
     let vars: Vec<TplVar> = [
-        TplVar { key: "SUBSCRIPTION_LINK", val: sub_url.clone() },
+        TplVar { key: "SUBSCRIPTION_LINK", val: links.sub_url.clone() },
         TplVar { key: "SUBSCRIPTION_LINK_ENCODED", val: enc_url.clone() },
-        TplVar { key: "SUBSCRIPTION_URL", val: sub_url.clone() },
-        TplVar { key: "SUB_URL", val: sub_url.clone() },
+        TplVar { key: "SUBSCRIPTION_URL", val: links.sub_url.clone() },
+        TplVar { key: "SUB_URL", val: links.sub_url.clone() },
         TplVar { key: "CRYPTO_LINK", val: crypto_best },
-        TplVar { key: "HAPP_CRYPT4_LINK", val: crypt4.clone() },
-        TplVar { key: "HAPP_CRYPT4", val: crypt4.clone() },
-        TplVar { key: "HAPP_CRYPT3_LINK", val: crypt3.clone() },
-        TplVar { key: "HAPP_CRYPT3", val: crypt3.clone() },
-        TplVar { key: "INCY_CRYPT1_LINK", val: incy1.clone() },
-        TplVar { key: "INCY_CRYPT1", val: incy1.clone() },
+        TplVar { key: "HAPP_CRYPT4_LINK", val: links.crypt4.clone() },
+        TplVar { key: "HAPP_CRYPT4", val: links.crypt4.clone() },
+        TplVar { key: "HAPP_CRYPT3_LINK", val: links.crypt3.clone() },
+        TplVar { key: "HAPP_CRYPT3", val: links.crypt3.clone() },
+        TplVar { key: "INCY_CRYPT1_LINK", val: links.incy1.clone() },
+        TplVar { key: "INCY_CRYPT1", val: links.incy1.clone() },
         TplVar { key: "BASE64_URL", val: b64_url },
         TplVar { key: "ENCODED_URL", val: enc_url },
         TplVar { key: "USERNAME", val: username.clone() },
@@ -298,44 +303,44 @@ priv fn simple_app(name: str, featured: bool, store_url: str, import_url: str) -
     panel.SubPageAppDef { name: name.clone(), featured: featured, blocks: blocks }
 }
 
-priv fn default_platforms(sub_url: str, crypt4: str, crypt3: str, incy1: str) -> Vec<panel.SubPagePlatform> {
-    let happ_link = if !crypt4.is_empty() { crypt4.clone() } else if !crypt3.is_empty() { crypt3.clone() } else { "happ://add/${sub_url}" }
-    let incy_link = if !incy1.is_empty() { incy1.clone() } else { sub_url.clone() }
-    let clash_link = "clash://install-config?url=${netutil.url_path_escape(sub_url)}"
-    let sb_link = "sing-box://import-remote-profile?url=${netutil.url_path_escape(sub_url)}"
+priv fn default_platforms(links: PageLinks) -> Vec<panel.SubPagePlatform> {
+    let happ_link = if !links.crypt4.is_empty() { links.crypt4.clone() } else if !links.crypt3.is_empty() { links.crypt3.clone() } else { "happ://add/${links.sub_url}" }
+    let incy_link = if !links.incy1.is_empty() { links.incy1.clone() } else { links.sub_url.clone() }
+    let clash_link = "clash://install-config?url=${netutil.url_path_escape(links.sub_url)}"
+    let sb_link = "sing-box://import-remote-profile?url=${netutil.url_path_escape(links.sub_url)}"
     [
         panel.SubPagePlatform {
             id: "ios",
             display_name: "iOS",
             apps: [
-                simple_app("Happ", true, "https://apps.apple.com/app/happ-proxy-utility/id6504287215", happ_link.clone()),
-                simple_app("INCY", false, "", incy_link.clone()),
-                simple_app("sing-box", false, "https://apps.apple.com/app/sing-box-vt/id6673731168", sb_link.clone()),
+                simple_app("Happ", true, "https://apps.apple.com/app/happ-proxy-utility/id6504287215", happ_link),
+                simple_app("INCY", false, "", incy_link),
+                simple_app("sing-box", false, "https://apps.apple.com/app/sing-box-vt/id6673731168", sb_link),
             ],
         },
         panel.SubPagePlatform {
             id: "android",
             display_name: "Android",
             apps: [
-                simple_app("Happ", true, "https://play.google.com/store/apps/details?id=com.happproxy", happ_link.clone()),
-                simple_app("FlClashX", false, "", clash_link.clone()),
-                simple_app("sing-box", false, "", sb_link.clone()),
+                simple_app("Happ", true, "https://play.google.com/store/apps/details?id=com.happproxy", happ_link),
+                simple_app("FlClashX", false, "", clash_link),
+                simple_app("sing-box", false, "", sb_link),
             ],
         },
         panel.SubPagePlatform {
             id: "macos",
             display_name: "macOS",
             apps: [
-                simple_app("Happ", true, "https://apps.apple.com/app/happ-proxy-utility/id6504287215", happ_link.clone()),
-                simple_app("FlClashX", false, "", clash_link.clone()),
-                simple_app("sing-box", false, "", sb_link.clone()),
+                simple_app("Happ", true, "https://apps.apple.com/app/happ-proxy-utility/id6504287215", happ_link),
+                simple_app("FlClashX", false, "", clash_link),
+                simple_app("sing-box", false, "", sb_link),
             ],
         },
         panel.SubPagePlatform {
             id: "windows",
             display_name: "Windows",
             apps: [
-                simple_app("FlClashX", true, "", clash_link.clone()),
+                simple_app("FlClashX", true, "", clash_link),
                 simple_app("Happ", false, "", happ_link),
             ],
         },
@@ -350,7 +355,7 @@ priv fn default_platforms(sub_url: str, crypt4: str, crypt3: str, incy1: str) ->
     ]
 }
 
-priv fn resolve_platforms(raw_platforms: Vec<panel.SubPagePlatform>, sub_url: str, crypt4: str, crypt3: str, incy1: str, username: str) -> Vec<panel.SubPagePlatform> {
+priv fn resolve_platforms(raw_platforms: Vec<panel.SubPagePlatform>, links: PageLinks, username: str) -> Vec<panel.SubPagePlatform> {
     let out: Vec<panel.SubPagePlatform> = []
     for p in raw_platforms {
         let apps: Vec<panel.SubPageAppDef> = []
@@ -359,7 +364,7 @@ priv fn resolve_platforms(raw_platforms: Vec<panel.SubPagePlatform>, sub_url: st
             for b in a.blocks {
                 let btns: Vec<panel.SubPageButton> = []
                 for btn in b.buttons {
-                    let resolved = resolve_url_template(btn.link, sub_url, crypt4, crypt3, incy1, username)
+                    let resolved = resolve_url_template(btn.link, links, username)
                     btns.push(panel.SubPageButton {
                         text: btn.text.clone(),
                         link: resolved,
@@ -672,7 +677,7 @@ pub fn render_subscription_page(
     let sub_url = ""
     let panel_crypto = ""
 
-    let doc = codec.json_parse(info_raw.view_of()) catch { _ => codec.JsonVal.Null }
+    let doc = codec.json_parse(info_raw.view_of()) ?? codec.JsonVal.Null
     if doc is .Obj(top) {
         let resp_v = codec.json_obj_get(top.view_of(), "response") ?? codec.JsonVal.Obj(top.clone())
         if resp_v is .Obj(rf) {
@@ -715,10 +720,11 @@ pub fn render_subscription_page(
         sub_url = "${scheme}://${h}/${short_uuid}"
     }
 
-    let c4 = happ_crypt4_link(sub_url) catch { _ => panel_crypto.clone() }
-    let c3 = if !panel_crypto.is_empty() { panel_crypto } else { happ_crypt3_link(sub_url) catch { _ => "" } }
+    let c4 = happ_crypt4_link(sub_url) ?? panel_crypto.clone()
+    let c3 = if !panel_crypto.is_empty() { panel_crypto } else { happ_crypt3_link(sub_url) ?? "" }
     let incy_name = if !cfg.page_title.is_empty() { cfg.page_title.clone() } else { "VPN" }
-    let incy1 = incy_crypt1_link(sub_url, incy_name) catch { _ => "" }
+    let incy1 = incy_crypt1_link(sub_url, incy_name) ?? ""
+    let links = PageLinks { sub_url, crypt4: c4, crypt3: c3, incy1 }
 
     let title = cfg.page_title.clone()
     let meta_title = ""
@@ -738,15 +744,15 @@ pub fn render_subscription_page(
             support_url = sc.support_url.clone()
             hide_get_link = sc.hide_get_link
             tv_enabled = sc.tv_enabled
-            let resolved_plats = resolve_platforms(sc.platforms, sub_url, c4, c3, incy1, username)
+            let resolved_plats = resolve_platforms(sc.platforms, links, username)
             if resolved_plats.len() > 0u64 { platforms = resolved_plats }
         }
     }
     if platforms.len() == 0u64 {
-        platforms = default_platforms(sub_url, c4, c3, incy1)
+        platforms = default_platforms(links)
     }
 
-    let qr_svg = qr_to_svg(sub_url)
+    let qr_svg = qr_to_svg(links.sub_url)
     let ctx = SubPageContext {
         title: title,
         meta_title: meta_title,
@@ -759,10 +765,10 @@ pub fn render_subscription_page(
         limit_bytes: limit_bytes,
         lifetime_bytes: lifetime_bytes,
         expire_at: expire_at,
-        sub_url: sub_url,
-        happ_crypt4: c4,
-        happ_crypt3: c3,
-        incy_crypt1: incy1,
+        sub_url: links.sub_url,
+        happ_crypt4: links.crypt4,
+        happ_crypt3: links.crypt3,
+        incy_crypt1: links.incy1,
         qr_svg: qr_svg,
         hide_get_link: hide_get_link,
         tv_enabled: tv_enabled,

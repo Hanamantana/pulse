@@ -35,13 +35,11 @@ priv fn bytes_has_subslice(hay: [u8], needle: str) -> bool {
         if hay[i] != f {
             continue
         }
-        let ok = true
-        for j in 1u64..nlen {
+        let ok = for j in 1u64..nlen {
             if hay[i + j] != nb[j] {
-                ok = false
-                break
+                break false
             }
-        }
+        } else { true }
         if ok {
             return true
         }
@@ -55,7 +53,7 @@ pub fn classify_body(body: [u8]) -> ClassifiedDoc {
     }
     if first == '[' {
         let parsed = codec.json_parse(body) catch {
-            _ => return ClassifiedDoc { kind: .Opaque, json: .None }
+            codec.JsonParseError { .. } => return ClassifiedDoc { kind: .Opaque, json: .None }
         }
         if parsed is .Arr(_) {
             return ClassifiedDoc { kind: .Xray, json: .Some(parsed) }
@@ -64,7 +62,7 @@ pub fn classify_body(body: [u8]) -> ClassifiedDoc {
     }
     if first == '{' {
         let parsed = codec.json_parse(body) catch {
-            _ => return ClassifiedDoc { kind: .Opaque, json: .None }
+            codec.JsonParseError { .. } => return ClassifiedDoc { kind: .Opaque, json: .None }
         }
         if parsed is .Obj(fields) {
             if codec.json_obj_get(fields.view_of(), "outbounds") is .Some(ov) {
@@ -79,7 +77,7 @@ pub fn classify_body(body: [u8]) -> ClassifiedDoc {
         return ClassifiedDoc { kind: .Opaque, json: .None }
     }
     let ydoc = yaml.parse_bytes(body) catch {
-        _ => return ClassifiedDoc { kind: .Opaque, json: .None }
+        yaml.Error { .. } => return ClassifiedDoc { kind: .Opaque, json: .None }
     }
     let .Some(jval) = codec.yaml_to_jsonval(ydoc) else {
         return ClassifiedDoc { kind: .Opaque, json: .None }
@@ -104,7 +102,7 @@ pub fn classify_body(body: [u8]) -> ClassifiedDoc {
 }
 
 
-pub fn filter_upstream_headers(headers: [(str, str)], strip_happ: bool) -> (str, str) {
+priv fn filter_upstream_headers(headers: [(str, str)], strip_happ: bool) -> (str, str) {
     let content_type: str = ""
     let out = std.bytes.Bytes.with_capacity(512u64)
     for pair in headers {
@@ -128,7 +126,7 @@ pub fn filter_upstream_headers(headers: [(str, str)], strip_happ: bool) -> (str,
             out.push_str("\r\n")
         }
     }
-    let extra = out.to_str() catch { std.Malformed { .. } => "" }
+    let extra = out.to_str() ?? ""
     (content_type, extra)
 }
 
@@ -155,6 +153,13 @@ priv fn needs_xray_template(
     }
 }
 
+pub struct SubscriptionClient {
+    pub user_agent: str,
+    pub accept: str,
+    pub client_ip: str,
+    pub hwid_headers: Vec<(str, str)>,
+}
+
 pub fn deliver_subscription(
     cfg: config.Config,
     pcache: panel.PanelCache,
@@ -164,19 +169,16 @@ pub fn deliver_subscription(
     short_uuid: str,
     force_xray_json: bool,
     method: http.Method,
-    move user_agent: str,
-    move accept: str,
+    move client: SubscriptionClient,
     accept_encoding: str,
-    move client_ip: str,
-    move hwid_headers: Vec<(str, str)>,
     now_ns: u64,
 ) -> http.Response needs { http.Client, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Fs } {
-    let is_head = method is http.Method.Head
-    let accept_gzip = client_accepts_gzip(accept_encoding)
-    let req_hwid = find_header_ci(hwid_headers.view_of(), "x-hwid")
+    let cache_mode = cached_body_mode(method, accept_encoding)
+    let is_head = cache_mode is .Head
+    let req_hwid = find_header_ci(client.hwid_headers.view_of(), "x-hwid")
     let (spec_sh, spec_gen) = istore.get_spec_with_generation(now_ns)
     let cache_key = if scache.enabled {
-        build_sub_cache_key_gen(short_uuid, force_xray_json, user_agent, accept, hwid_headers.view_of(), spec_gen)
+        build_sub_cache_key_gen(short_uuid, force_xray_json, client.user_agent, client.accept, client.hwid_headers.view_of(), spec_gen)
     } else {
         ""
     }
@@ -196,7 +198,7 @@ pub fn deliver_subscription(
     }
     let stale_entry: Option<CachedSubEntry> = .None
     if scache.enabled {
-        match scache.try_serve(cache_key, is_head, accept_gzip, now_ns) {
+        match scache.try_serve(cache_key, cache_mode, now_ns) {
             .Hit(resp) => {
                 std.sync.Shared.release(move spec_sh)
                 return resp
@@ -206,7 +208,7 @@ pub fn deliver_subscription(
         }
     }
 
-    let is_happ = netutil.contains_ascii_ci(user_agent, "happ")
+    let is_happ = netutil.contains_ascii_ci(client.user_agent, "happ")
     let sub_path = if force_xray_json {
         "/api/sub/${short_uuid}/v2ray-json"
     } else {
@@ -229,8 +231,8 @@ pub fn deliver_subscription(
     }
     let linked_active = linked_spec_opt.is_some()
 
-    let merge_ctx: Option<(str, str, str, Vec<(str, str)>)> = if linked_active {
-        .Some((user_agent.clone(), accept.clone(), client_ip.clone(), hwid_headers.clone()))
+    let merge_ctx: Option<SubscriptionClient> = if linked_active {
+        .Some(client.clone())
     } else {
         .None
     }
@@ -238,17 +240,17 @@ pub fn deliver_subscription(
     let upstream = pcache.forward_subscription(cfg, panel.ForwardSubReq {
         path: sub_path,
         method: method,
-        user_agent: move user_agent,
-        accept: move accept,
-        client_ip: move client_ip,
-        hwid_headers: move hwid_headers,
+        user_agent: move client.user_agent,
+        accept: move client.accept,
+        client_ip: move client.client_ip,
+        hwid_headers: move client.hwid_headers,
         strip_happ: !is_happ,
     }, now_ns) catch {
         e => {
             std.sync.Shared.release(move spec_sh)
             scache.trip_breaker(now_ns)
             if stale_entry is .Some(entry) {
-                return build_cached_response(move entry, is_head, accept_gzip, "STALE")
+                return build_cached_response(move entry, cache_mode, "STALE")
             }
             let status: u16 = if e.timed_out { 504u16 } else { 502u16 }
             return http.Response {
@@ -264,7 +266,7 @@ pub fn deliver_subscription(
         scache.trip_breaker(now_ns)
         if stale_entry is .Some(entry) {
             std.sync.Shared.release(move spec_sh)
-            return build_cached_response(move entry, is_head, accept_gzip, "STALE")
+            return build_cached_response(move entry, cache_mode, "STALE")
         }
     } else if upstream.status >= 400u16 {
         scache.reset_breaker()
@@ -339,14 +341,14 @@ pub fn deliver_subscription(
                                         .Some(pcache.forward_subscription(cfg, panel.ForwardSubReq {
                                             path: cpath,
                                             method: http.Method.Get,
-                                            user_agent: mc.0.clone(),
-                                            accept: mc.1.clone(),
-                                            client_ip: mc.2.clone(),
-                                            hwid_headers: mc.3.clone(),
+                                            user_agent: mc.user_agent.clone(),
+                                            accept: mc.accept.clone(),
+                                            client_ip: mc.client_ip.clone(),
+                                            hwid_headers: mc.hwid_headers.clone(),
                                             strip_happ: !is_happ,
                                         }, now_ns)?)
                                     } catch {
-                                        _ => .None
+                                        panel.PanelError { .. } => .None
                                     }
                                     if cresp_opt is .Some(cr) {
                                         if cr.status == 200u16 && cr.body.len() > 0u64 {

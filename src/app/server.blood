@@ -123,11 +123,13 @@ pub fn handle_pulse_request(
             short_uuid,
             rid == ROUTE_SUB_XRAY,
             req.method(),
-            move ua,
-            move accept,
+            subscription.SubscriptionClient {
+                user_agent: move ua,
+                accept: move accept,
+                client_ip: move client_ip,
+                hwid_headers: move hwid,
+            },
             accept_encoding,
-            move client_ip,
-            move hwid,
             now_ns,
         )
         return http.Outcome.Reply(resp)
