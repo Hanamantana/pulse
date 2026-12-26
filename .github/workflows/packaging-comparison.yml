@@ -26,7 +26,7 @@ jobs:
       - name: Start an isolated registry on this runner
         run: |
           docker run -d --name registry -p 127.0.0.1:5000:5000 registry:3
-          curl --retry 5 --retry-connrefused -fsS http://127.0.0.1:5000/v2/
+          curl --retry 5 --retry-all-errors -fsS http://127.0.0.1:5000/v2/
 
       - name: Set up Docker Buildx
         if: matrix.method == 'baseline'
