@@ -23,7 +23,7 @@ priv fn release_pulse_state(move state: std.sync.Shared<PulseState>) needs { std
 
 priv layer SignalTicker(watcher: std.sys.SignalWatcher): http.Ticker needs { std.sys.Signals } {
     fn on_tick(_now_ms: u64) -> http.TickAction {
-        let sig_opt = std.sys.Signals.try_recv(watcher) catch { _ => .None }
+        let sig_opt = std.sys.Signals.try_recv(watcher) ?? .None
         if sig_opt is .Some(_) {
             return http.TickAction.Stop
         }
@@ -200,7 +200,7 @@ pub fn main() -> u8 {
                 }
                 release_pulse_state(move state_for_workers)
             }
-            std.sys.Signals.close(move sig_watcher) catch { _ => () }
+            std.sys.Signals.close(move sig_watcher) ?? ()
             injector.InjectorStore.release(move istore_for_prober)
             injector.release_probe_results_handle(move probe_results_for_metrics)
             std.sync.Shared.release_with(move stop_flag) { move sf =>

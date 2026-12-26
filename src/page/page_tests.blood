@@ -32,13 +32,17 @@ test "remnawave_subpage_v1_config_parsing_and_render" {
         assert sc.platforms[0u64].apps[0u64].name == "Happ"
         assert sc.platforms[1u64].id == "appleTV"
 
-        let resolved = resolve_url_template("rabbithole://add/{{SUBSCRIPTION_LINK}}?u={{USERNAME}}&c={{HAPP_CRYPT4_LINK}}", "https://sub.example.com/u1", "happ://crypt4/abc", "", "", "alice")
+        let links = PageLinks { sub_url: "https://sub.example.com/u1", crypt4: "happ://crypt4/abc" }
+        let resolved = resolve_url_template("rabbithole://add/{{SUBSCRIPTION_LINK}}?u={{USERNAME}}&c={{HAPP_CRYPT4_LINK}}", links, "alice")
         assert resolved == "rabbithole://add/https://sub.example.com/u1?u=alice&c=happ://crypt4/abc"
+        let fallback = PageLinks { sub_url: "https://s.io/x", crypt3: "c3", incy1: "i1" }
+        assert resolve_url_template("{{CRYPTO_LINK}}|{{HAPP_CRYPT3}}|{{INCY_CRYPT1}}", fallback, "alice") == "c3|c3|i1"
 
         // Single-pass edge cases: unknown placeholder preserved, nested braces, unclosed brace, no re-expansion
-        let edge = resolve_url_template("{{{USERNAME}}}|{{HAPP_CODE}}|{{broken {{SUB_URL}}|{{USERNAME}}", "https://s.io/x", "", "", "", "{{SUB_URL}}")
+        let plain_links = PageLinks { sub_url: "https://s.io/x" }
+        let edge = resolve_url_template("{{{USERNAME}}}|{{HAPP_CODE}}|{{broken {{SUB_URL}}|{{USERNAME}}", plain_links, "{{SUB_URL}}")
         assert edge == "{{{SUB_URL}}}|{{HAPP_CODE}}|{{broken https://s.io/x|{{SUB_URL}}"
-        assert resolve_url_template("https://static.example.com/no-vars", "https://s.io/x", "", "", "", "alice") == "https://static.example.com/no-vars"
+        assert resolve_url_template("https://static.example.com/no-vars", plain_links, "alice") == "https://static.example.com/no-vars"
 
         let ctx = SubPageContext {
             title: "My <VPN>",

@@ -1,5 +1,16 @@
 namespace panel;
 
+test "response_body_excludes_head_and_extra_bytes" {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("headbody-dataextra")
+    let body = into_response_body(move rx, 4u64, 9u64)
+    assert std.text.from_utf8_slice(body.view_of())? == "body-data"
+
+    let empty = std.bytes.Bytes.new()
+    empty.push_str("head")
+    assert into_response_body(move empty, 4u64, 0u64).len() == 0u64
+}
+
 test "parse_user_metadata_rwp_trust_and_linked_subs" {
     provide { std.sys.Host } {
         let raw1 = "{\"response\":{\"metadata\":{\"rwp_trust\":\"trusted\",\"rwp_trust_level\":3,\"linked_subs\":[10,20,10,99]}}}"

@@ -58,7 +58,7 @@ priv fn parse_query_kv(query: str) -> Vec<(str, str)> {
     while i <= raw.len() {
         if i == raw.len() || raw[i] == '&' {
             if i > start {
-                let part = std.text.from_utf8_slice(raw.view_of()[start..i]) catch { std.Malformed { .. } => "" }
+                let part = std.text.from_utf8_slice(raw.view_of()[start..i]) ?? ""
                 if !part.is_empty() {
                     let (k, vopt) = split_once_u8(part, '=')
                     let kl = netutil.ascii_lower(netutil.percent_decode(k.trim()))
@@ -96,7 +96,7 @@ priv fn parse_alpn_csv(raw_alpn: str) -> Vec<str> {
     while i <= raw.len() {
         if i == raw.len() || raw[i] == ',' {
             if i > start {
-                let item = std.text.from_utf8_slice(raw.view_of()[start..i]) catch { std.Malformed { .. } => "" }
+                let item = std.text.from_utf8_slice(raw.view_of()[start..i]) ?? ""
                 let t = item.trim()
                 if !t.is_empty() {
                     out.push(t)
@@ -308,7 +308,7 @@ priv fn try_decode_b64_str(s: str) -> Option<str> {
     let dec = std.enc.base64_decode_vec(raw.view_of(), std.enc.Base64.Standard) catch {
         _ => std.enc.base64_decode_vec(raw.view_of(), std.enc.Base64.StandardNoPad) catch {
             _ => std.enc.base64_decode_vec(raw.view_of(), std.enc.Base64.UrlNoPad) catch {
-                _ => return .None
+                std.Malformed { .. } => return .None
             }
         }
     }
@@ -648,7 +648,7 @@ pub fn parse_sub_body_to_payload(body: [u8], tag_prefix: str, max_nodes: u64) ->
     let first = tb[0u64]
 
     if first == '[' {
-        let parsed_arr = codec.json_parse(tb.view_of()) catch { _ => codec.JsonVal.Null }
+        let parsed_arr = codec.json_parse(tb.view_of()) ?? codec.JsonVal.Null
         if parsed_arr is .Arr(profiles) {
             let xray_obs: Vec<codec.JsonVal> = []
             for prof in profiles {
@@ -678,7 +678,7 @@ pub fn parse_sub_body_to_payload(body: [u8], tag_prefix: str, max_nodes: u64) ->
     }
 
     if first == '{' {
-        let parsed_obj = codec.json_parse(tb.view_of()) catch { _ => codec.JsonVal.Null }
+        let parsed_obj = codec.json_parse(tb.view_of()) ?? codec.JsonVal.Null
         if parsed_obj is .Obj(fields) {
             if codec.json_obj_get(fields.view_of(), "outbounds") is .Some(.Arr(obs)) {
                 let sb_obs: Vec<codec.JsonVal> = []
@@ -707,7 +707,7 @@ pub fn parse_sub_body_to_payload(body: [u8], tag_prefix: str, max_nodes: u64) ->
     }
 
     if trimmed.contains("proxies:") {
-        let ydoc_opt: Option<yaml.Doc> = try { .Some(yaml.parse_bytes(tb.view_of())?) } catch { _ => .None }
+        let ydoc_opt: Option<yaml.Doc> = (try yaml.parse_bytes(tb.view_of())).ok()
         if ydoc_opt is .Some(ydoc) {
             if codec.yaml_to_jsonval(ydoc) is .Some(.Obj(fields)) {
                 if codec.json_obj_get(fields.view_of(), "proxies") is .Some(.Arr(plist)) {

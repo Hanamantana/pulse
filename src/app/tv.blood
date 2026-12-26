@@ -29,7 +29,7 @@ pub fn TvLimiter.allow(tv: TvLimiter, ip: str, now_ns: u64) -> bool {
         if lim.len() > 3500u64 {
             let _ = lim.retain_recent(now_ns)
         }
-        lim.allow(key.clone(), now_ns) catch { _ => false }
+        lim.allow(key.clone(), now_ns) ?? false
     }
 }
 
@@ -93,7 +93,7 @@ pub fn handle_tv_sendcode(
     }
 
     let doc = codec.json_parse(body) catch {
-        _ => return http.Response {
+        codec.JsonParseError { .. } => return http.Response {
             status: 400u16,
             content_type: "application/json",
             headers: "Cache-Control: no-store\r\n",
@@ -118,8 +118,8 @@ pub fn handle_tv_sendcode(
     let target = "${cfg.tv_base_url}/${netutil.url_path_escape(code)}"
 
     let hdrs = http.ClientHeaders.new()
-    hdrs.set("Content-Type", "application/json") catch { _ => () }
-    hdrs.set("User-Agent", "pulse/1.0") catch { _ => () }
+    hdrs.set("Content-Type", "application/json") ?? ()
+    hdrs.set("User-Agent", "pulse/1.0") ?? ()
 
     let creq = http.ClientRequest {
         method: http.Method.Post,

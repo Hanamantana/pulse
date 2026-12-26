@@ -101,7 +101,7 @@ priv fn default_platform_label(id: str) -> str {
 
 pub fn parse_subpage_config_templates(raw_json: [u8]) -> ParsedSubpageConfig {
     let tv_on = subpage_config_has_happ_tv(raw_json)
-    let doc = codec.json_parse(raw_json) catch { _ => return empty_subpage_config(tv_on) }
+    let doc = codec.json_parse(raw_json) catch { codec.JsonParseError { .. } => return empty_subpage_config(tv_on) }
     let .Obj(top) = doc else { return empty_subpage_config(tv_on) }
     let rf: [codec.JsonField] = match codec.json_obj_get(top.view_of(), "response") {
         .Some(.Obj(inner)) => inner.view_of(),

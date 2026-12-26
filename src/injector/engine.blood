@@ -12,13 +12,11 @@ priv fn bytes_contains_str(hay: [u8], needle: str) -> bool {
         if hay[i] != f {
             continue
         }
-        let ok = true
-        for j in 1u64..nlen {
+        let ok = for j in 1u64..nlen {
             if hay[i + j] != nb[j] {
-                ok = false
-                break
+                break false
             }
-        }
+        } else { true }
         if ok {
             return true
         }
@@ -535,13 +533,9 @@ pub fn apply_mihomo_mount(
                                                     let kept_u: Vec<codec.JsonVal> = []
                                                     for u in move uarr {
                                                         let rm = match u {
-                                                            .Str(s) => {
-                                                                let hit = false
-                                                                for ep in emptied_providers {
-                                                                    if ep == s { hit = true; break }
-                                                                }
-                                                                hit
-                                                            },
+                                                            .Str(s) => for ep in emptied_providers {
+                                                                if ep == s { break true }
+                                                            } else { false },
                                                             _ => false,
                                                         }
                                                         if !rm {
@@ -637,7 +631,7 @@ pub fn apply_mihomo_mount(
                     weave_mihomo_group(mut groups, br.group, br.after, mount.name, true)
                 }
                 if !(mount.mihomo.group_mode is .Inline) {
-                    let grp = build_mihomo_group_obj(mount.name.clone(), mount.mihomo, move payload.mihomo_names)
+                    let grp = build_mihomo_group_obj(mount.name, mount.mihomo, move payload.mihomo_names)
                     groups.push(move grp)
                 }
                 codec.json_obj_set(mut fields, "proxy-groups", codec.JsonVal.Arr(groups))
@@ -739,7 +733,7 @@ pub fn apply_mihomo_mount(
                 weave_mihomo_group(mut groups, br.group, br.after, mount.name, true)
             }
             if !(mount.mihomo.group_mode is .Inline) {
-                let grp = build_mihomo_group_obj(mount.name.clone(), mount.mihomo, move payload.mihomo_names)
+                let grp = build_mihomo_group_obj(mount.name, mount.mihomo, move payload.mihomo_names)
                 groups.push(move grp)
             }
             codec.json_obj_set(mut fields, "proxy-groups", codec.JsonVal.Arr(groups))
@@ -974,7 +968,7 @@ pub fn apply_singbox_mount(
             let orig_count = kept.len()
             kept.append_move(move payload.singbox_outbounds)
             if !(mount.singbox.group_mode is .Inline) && !mount.name.is_empty() && payload.singbox_tags.len() > 0u64 {
-                kept.push(build_sb_group_obj(mount.name.clone(), mount.singbox, payload.singbox_tags.view_of()))
+                kept.push(build_sb_group_obj(mount.name, mount.singbox, payload.singbox_tags.view_of()))
             }
 
             let extra: Vec<str> = []

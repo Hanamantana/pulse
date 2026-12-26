@@ -68,7 +68,7 @@ pub fn fetch_checker_snapshot(url: str, basic_auth: str) -> CheckerSnapshot need
     let hdrs = http.ClientHeaders.new()
     if !basic_auth.is_empty() {
         let b64 = std.enc.base64_str(std.bytes.of_str(basic_auth).view_of(), std.enc.Base64.Standard)
-        hdrs.set("Authorization", "Basic $b64") catch { _ => () }
+        hdrs.set("Authorization", "Basic $b64") ?? ()
     }
     let creq = http.ClientRequest {
         method: http.Method.Get,
@@ -87,7 +87,7 @@ pub fn fetch_checker_snapshot(url: str, basic_auth: str) -> CheckerSnapshot need
     parse_checker_proxies(resp.body.view_of())?
 }
 
-pub fn filter_nodes_fail_open(nodes: [VlessNode], snap: CheckerSnapshot) -> Vec<VlessNode> {
+priv fn filter_nodes_fail_open(nodes: [VlessNode], snap: CheckerSnapshot) -> Vec<VlessNode> {
     if snap.online.len() == 0u64 {
         let kept: Vec<VlessNode> = []
         for n in nodes { kept.push(n.clone()) }

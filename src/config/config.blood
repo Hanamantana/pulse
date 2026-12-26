@@ -90,9 +90,7 @@ priv fn env_u64(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
     if raw.is_empty() {
         return fallback
     }
-    std.num.parse_u64(raw) catch {
-        _ => fallback,
-    }
+    std.num.parse_u64(raw) ?? fallback
 }
 
 pub fn parse_byte_size(raw: str, fallback: u64) -> u64 {
@@ -105,29 +103,29 @@ pub fn parse_byte_size(raw: str, fallback: u64) -> u64 {
     if s.ends_with("gb") {
         mult = 1_073_741_824u64
         let b = std.bytes.of_str(s)
-        num_str = std.text.from_utf8_slice(b.view_of()[0u64..b.len() - 2u64]) catch { _ => return fallback }
+        num_str = std.text.from_utf8_slice(b.view_of()[0u64..b.len() - 2u64]) catch { std.Malformed { .. } => return fallback }
     } else if s.ends_with("g") {
         mult = 1_073_741_824u64
         let b = std.bytes.of_str(s)
-        num_str = std.text.from_utf8_slice(b.view_of()[0u64..b.len() - 1u64]) catch { _ => return fallback }
+        num_str = std.text.from_utf8_slice(b.view_of()[0u64..b.len() - 1u64]) catch { std.Malformed { .. } => return fallback }
     } else if s.ends_with("mb") {
         mult = 1_048_576u64
         let b = std.bytes.of_str(s)
-        num_str = std.text.from_utf8_slice(b.view_of()[0u64..b.len() - 2u64]) catch { _ => return fallback }
+        num_str = std.text.from_utf8_slice(b.view_of()[0u64..b.len() - 2u64]) catch { std.Malformed { .. } => return fallback }
     } else if s.ends_with("m") {
         mult = 1_048_576u64
         let b = std.bytes.of_str(s)
-        num_str = std.text.from_utf8_slice(b.view_of()[0u64..b.len() - 1u64]) catch { _ => return fallback }
+        num_str = std.text.from_utf8_slice(b.view_of()[0u64..b.len() - 1u64]) catch { std.Malformed { .. } => return fallback }
     } else if s.ends_with("kb") {
         mult = 1_024u64
         let b = std.bytes.of_str(s)
-        num_str = std.text.from_utf8_slice(b.view_of()[0u64..b.len() - 2u64]) catch { _ => return fallback }
+        num_str = std.text.from_utf8_slice(b.view_of()[0u64..b.len() - 2u64]) catch { std.Malformed { .. } => return fallback }
     } else if s.ends_with("k") {
         mult = 1_024u64
         let b = std.bytes.of_str(s)
-        num_str = std.text.from_utf8_slice(b.view_of()[0u64..b.len() - 1u64]) catch { _ => return fallback }
+        num_str = std.text.from_utf8_slice(b.view_of()[0u64..b.len() - 1u64]) catch { std.Malformed { .. } => return fallback }
     }
-    let val = std.num.parse_u64(num_str.trim()) catch { _ => return fallback }
+    let val = std.num.parse_u64(num_str.trim()) catch { std.Malformed { .. } | std.Overflow { .. } => return fallback }
     val * mult
 }
 

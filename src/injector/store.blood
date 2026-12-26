@@ -191,11 +191,7 @@ pub fn InjectorStore.get_tls_roots(store: InjectorStore) -> Option<tls.TrustStor
     if cached is .Some(_) {
         return cached
     }
-    let loaded: Option<tls.TrustStore> = try {
-        .Some(tls.TrustStore.system()?)
-    } catch {
-        _ => .None
-    }
+    let loaded = (try tls.TrustStore.system()).ok()
     if loaded is .Some(r) {
         std.sync.Shared.with_mutex(store.tls_roots) { mut opt =>
             if opt is .None {
@@ -236,20 +232,16 @@ pub fn InjectorStore.set_probe_result(store: InjectorStore, move res: ProbeSourc
 /// Short-circuits without cloning or allocating when all entries are still active.
 pub fn InjectorStore.prune_probe_results(store: InjectorStore, active_names: [str]) {
     let dropped: Vec<ProbeSourceResult> = std.sync.Shared.with_mutex(store.probe_results) { mut list =>
-        let needs_prune = false
-        for item in list {
-            let keep = false
-            for nm in active_names {
+        let needs_prune = for item in list {
+            let keep = for nm in active_names {
                 if nm == item.source_name {
-                    keep = true
-                    break
+                    break true
                 }
-            }
+            } else { false }
             if !keep {
-                needs_prune = true
-                break
+                break true
             }
-        }
+        } else { false }
         if !needs_prune {
             return []
         }
@@ -258,13 +250,11 @@ pub fn InjectorStore.prune_probe_results(store: InjectorStore, active_names: [st
         let kept: Vec<ProbeSourceResult> = []
         let to_drop: Vec<ProbeSourceResult> = []
         for item in move old_list {
-            let keep = false
-            for nm in active_names {
+            let keep = for nm in active_names {
                 if nm == item.source_name {
-                    keep = true
-                    break
+                    break true
                 }
-            }
+            } else { false }
             if keep {
                 kept.push(move item)
             } else {
@@ -297,10 +287,6 @@ pub fn snapshot_probe_metrics_from(
         }
         out
     }
-}
-
-pub fn InjectorStore.snapshot_probe_metrics(store: InjectorStore) -> Vec<ProbeSourceMetrics> {
-    snapshot_probe_metrics_from(store.probe_results)
 }
 
 /// Filters and reorders a SourcePayload by winning node indices (preserving aligned
@@ -394,13 +380,11 @@ pub fn InjectorStore.get_spec_with_generation(store: InjectorStore, now_ns: u64)
             pre_paths.push(c.injectors_file.clone())
         }
         for ps in prev_stamps {
-            let seen = false
-            for p in pre_paths {
+            let seen = for p in pre_paths {
                 if p == ps.path {
-                    seen = true
-                    break
+                    break true
                 }
-            }
+            } else { false }
             if !seen {
                 pre_paths.push(ps.path.clone())
             }
@@ -555,7 +539,7 @@ pub fn InjectorStore.fingerprint_raw_source(
         }
         std.Result.Ok(cs)
     }) catch {
-        _ => return .None
+        std.tasks.Cancelled { .. } => return .None
     }
     match res {
         std.Result.Ok(sh) => {
@@ -588,7 +572,7 @@ pub fn InjectorStore.get_raw_source(
         }
         std.Result.Ok(cs)
     }) catch {
-        _ => return .None
+        std.tasks.Cancelled { .. } => return .None
     }
     match res {
         std.Result.Ok(sh) => {
@@ -650,7 +634,7 @@ pub fn InjectorStore.get_payload(
         }
         std.Result.Ok(cs)
     }) catch {
-        _ => return .None
+        std.tasks.Cancelled { .. } => return .None
     }
     let sh = match res {
         std.Result.Ok(s) => s,
@@ -677,7 +661,7 @@ pub fn InjectorStore.get_payload(
         }
         std.Result.Ok(snap)
     }) catch {
-        _ => return .Some(nodes_to_payload(raw_nodes.view_of()))
+        std.tasks.Cancelled { .. } => return .Some(nodes_to_payload(raw_nodes.view_of()))
     }
     match chk_res {
         std.Result.Ok(sh2) => {

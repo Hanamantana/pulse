@@ -112,7 +112,7 @@ pub fn incy_crypt1_link(sub_url: str, name: str) -> str needs { std.sys.Random }
 }
 
 pub fn generate_csp_nonce() -> str needs { std.sys.Random } {
-    let raw = std.sys.Random.bytes(16u64) catch { _ => return "00112233445566778899aabbccddeeff" }
+    let raw = std.sys.Random.bytes(16u64) catch { std.os.Errno { .. } => return "00112233445566778899aabbccddeeff" }
     let out = std.bytes.Bytes.with_capacity(32u64)
     for b in raw {
         out.push_hex(b.to_u64(), 2u64, std.enc.Case.Lower)

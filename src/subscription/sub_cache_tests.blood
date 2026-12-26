@@ -35,6 +35,24 @@ test "parse_byte_size_units" {
     assert config.parse_byte_size("2g", 0u64) == 2_147_483_648u64
     assert config.parse_byte_size("", 99u64) == 99u64
     assert config.parse_byte_size("bad", 99u64) == 99u64
+    assert config.parse_byte_size("badMB", 99u64) == 99u64
+    assert config.parse_byte_size("18446744073709551616k", 99u64) == 99u64
+}
+
+test "cached_body_mode_and_invalid_gzip" {
+    assert cached_body_mode(.Head, "gzip") is .Head
+    assert cached_body_mode(.Get, "br, GZip") is .Gzip
+    assert cached_body_mode(.Get, "") is .Plain
+
+    let corrupt = CachedSubEntry {
+        content_type: "text/plain",
+        headers: "",
+        gzip_body: [0u8],
+        raw_len: 4u64,
+        fetched_ns: 1u64,
+    }
+    let response = build_cached_response(move corrupt, .Plain, "HIT")
+    assert response.status == 500u16
 }
 
 test "sub_cache_key_normalization_and_hwid" {
@@ -70,13 +88,14 @@ test "sub_cache_fixed_soft_ttl_and_sliding_hard_tti" {
     let body = std.bytes.of_str("proxies:\n  - name: test-node\n    type: vless\n")
     sc.put("k1", "text/yaml", "profile-title: test\r\n", body.view_of(), t0)
 
-    assert sc.lookup("k1", t0 + 30u64 * sec) is .Fresh(_)
-    assert sc.lookup("k1", t0 + 59u64 * sec) is .Fresh(_)
-    assert sc.lookup("k1", t0 + 61u64 * sec) is .Stale(_)
+    assert lookup_cached_entry(sc, "k1", t0 + 30u64 * sec) is .Fresh(_)
+    assert lookup_cached_entry(sc, "k1", t0 + 59u64 * sec) is .Fresh(_)
+    assert lookup_cached_entry(sc, "k1", t0 + 60u64 * sec) is .Stale(_)
+    assert lookup_cached_entry(sc, "k1", t0 + 61u64 * sec) is .Stale(_)
 
-    assert sc.lookup("k1", t0 + 200u64 * sec) is .Stale(_)
-    assert sc.lookup("k1", t0 + 450u64 * sec) is .Stale(_)
-    assert sc.lookup("k1", t0 + 800u64 * sec) is .Miss
+    assert lookup_cached_entry(sc, "k1", t0 + 200u64 * sec) is .Stale(_)
+    assert lookup_cached_entry(sc, "k1", t0 + 450u64 * sec) is .Stale(_)
+    assert lookup_cached_entry(sc, "k1", t0 + 800u64 * sec) is .Miss
 }
 
 test "sub_cache_gzip_roundtrip_and_zero_copy" {
@@ -89,11 +108,11 @@ test "sub_cache_gzip_roundtrip_and_zero_copy" {
     let t0 = 10_000_000_000u64
     sc.put("happ1", "application/json", "subscription-userinfo: upload=1\r\n", raw_bytes.view_of(), t0)
 
-    let .Fresh(e1) = sc.lookup("happ1", t0 + 1u64) else {
+    let .Fresh(e1) = lookup_cached_entry(sc, "happ1", t0 + 1u64) else {
         assert false
         return ()
     }
-    let resp_gz = build_cached_response(move e1, false, true, "HIT")
+    let resp_gz = build_cached_response(move e1, .Gzip, "HIT")
     assert resp_gz.status == 200u16
     assert resp_gz.headers.contains("Content-Encoding: gzip")
     assert resp_gz.headers.contains("X-Pulse-Cache: HIT")
@@ -105,11 +124,11 @@ test "sub_cache_gzip_roundtrip_and_zero_copy" {
         assert false
     }
 
-    let .Fresh(e2) = sc.lookup("happ1", t0 + 2u64) else {
+    let .Fresh(e2) = lookup_cached_entry(sc, "happ1", t0 + 2u64) else {
         assert false
         return ()
     }
-    let resp_plain = build_cached_response(move e2, false, false, "STALE")
+    let resp_plain = build_cached_response(move e2, .Plain, "STALE")
     assert !resp_plain.headers.contains("Content-Encoding: gzip")
     assert resp_plain.headers.contains("X-Pulse-Cache: STALE")
     if resp_plain.body is http.Body.Bytes(plain_bytes) {
@@ -138,9 +157,9 @@ test "sub_cache_breaker_and_remove" {
 
     let body = std.bytes.of_str("vless://test")
     sc.put("revoked", "text/plain", "", body.view_of(), t0)
-    assert sc.lookup("revoked", t0 + sec) is .Fresh(_)
+    assert lookup_cached_entry(sc, "revoked", t0 + sec) is .Fresh(_)
     sc.remove("revoked", t0 + 2u64 * sec)
-    assert sc.lookup("revoked", t0 + 3u64 * sec) is .Miss
+    assert lookup_cached_entry(sc, "revoked", t0 + 3u64 * sec) is .Miss
 }
 
 @tag("good")
@@ -156,7 +175,7 @@ test "sub_cache_try_serve_and_serve_stale" {
     sc.put("k_serve", "text/yaml", "profile-title: test\r\n", raw_bytes.view_of(), t0)
 
     // Fresh HEAD hit (zero gzip_body copy)
-    if sc.try_serve("k_serve", true, true, t0 + 10u64 * sec) is .Hit(resp_head) {
+    if sc.try_serve("k_serve", .Head, t0 + 10u64 * sec) is .Hit(resp_head) {
         assert resp_head.status == 200u16
         assert resp_head.headers.contains("X-Pulse-Cache: HIT")
         if resp_head.body is http.Body.Bytes(b) {
@@ -169,7 +188,7 @@ test "sub_cache_try_serve_and_serve_stale" {
     }
 
     // Fresh plain hit (direct decompress without cloning gzip_body)
-    if sc.try_serve("k_serve", false, false, t0 + 20u64 * sec) is .Hit(resp_plain) {
+    if sc.try_serve("k_serve", .Plain, t0 + 20u64 * sec) is .Hit(resp_plain) {
         assert resp_plain.status == 200u16
         assert resp_plain.headers.contains("X-Pulse-Cache: HIT")
         if resp_plain.body is http.Body.Bytes(b) {
@@ -183,11 +202,11 @@ test "sub_cache_try_serve_and_serve_stale" {
     }
 
     // Stale with breaker closed -> StaleNeedsRevalidate with owned fallback entry
-    if sc.try_serve("k_serve", false, true, t0 + 70u64 * sec) is .StaleNeedsRevalidate(stale_entry) {
+    if sc.try_serve("k_serve", .Gzip, t0 + 70u64 * sec) is .StaleNeedsRevalidate(stale_entry) {
         // Fallback survives cache eviction during upstream revalidation
         sc.remove("k_serve", t0 + 71u64 * sec)
-        assert sc.lookup("k_serve", t0 + 71u64 * sec) is .Miss
-        let resp_fallback = build_cached_response(move stale_entry, false, false, "STALE")
+        assert lookup_cached_entry(sc, "k_serve", t0 + 71u64 * sec) is .Miss
+        let resp_fallback = build_cached_response(move stale_entry, .Plain, "STALE")
         assert resp_fallback.headers.contains("X-Pulse-Cache: STALE")
         if resp_fallback.body is http.Body.Bytes(b) {
             let s = std.text.from_utf8_slice(b.view_of()) catch { _ => { assert false; return () } }
@@ -203,7 +222,7 @@ test "sub_cache_try_serve_and_serve_stale" {
     sc.put("k_serve", "text/yaml", "profile-title: test\r\n", raw_bytes.view_of(), t0)
 
     // Explicit serve_stale fallback (decompresses outside shard lock)
-    if sc.serve_stale("k_serve", false, false, t0 + 71u64 * sec) is .Some(resp_stale) {
+    if serve_stale(sc, "k_serve", .Plain, t0 + 71u64 * sec) is .Some(resp_stale) {
         assert resp_stale.headers.contains("X-Pulse-Cache: STALE")
         if resp_stale.body is http.Body.Bytes(b) {
             let s = std.text.from_utf8_slice(b.view_of()) catch { _ => { assert false; return () } }
@@ -217,7 +236,7 @@ test "sub_cache_try_serve_and_serve_stale" {
 
     // Stale with breaker open -> immediate STALE Hit
     sc.trip_breaker(t0 + 72u64 * sec)
-    if sc.try_serve("k_serve", false, true, t0 + 75u64 * sec) is .Hit(resp_brk) {
+    if sc.try_serve("k_serve", .Gzip, t0 + 75u64 * sec) is .Hit(resp_brk) {
         assert resp_brk.headers.contains("Content-Encoding: gzip")
         assert resp_brk.headers.contains("X-Pulse-Cache: STALE")
     } else {

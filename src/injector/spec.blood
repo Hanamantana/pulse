@@ -290,7 +290,7 @@ priv fn parse_str_array(v: Option<view codec.JsonVal>) -> Vec<str> {
 priv fn parse_duration_secs(v: Option<view codec.JsonVal>, fallback: u64) -> u64 {
     let .Some(val) = v else { return fallback }
     match val {
-        .Num(s) => std.num.parse_u64(s) catch { _ => fallback },
+        .Num(s) => std.num.parse_u64(s) ?? fallback,
         .Str(s) => {
             let t = netutil.ascii_lower(s.trim())
             if t.is_empty() { return fallback }
@@ -298,12 +298,12 @@ priv fn parse_duration_secs(v: Option<view codec.JsonVal>, fallback: u64) -> u64
             let last = raw[raw.len() - 1u64]
             if last == 'h' || last == 'm' || last == 's' {
                 let num_s = std.text.from_utf8_slice(raw.view_of()[0u64..raw.len() - 1u64]) catch { std.Malformed { .. } => return fallback }
-                let n = std.num.parse_u64(num_s) catch { _ => return fallback }
+                let n = std.num.parse_u64(num_s) catch { std.Malformed { .. } | std.Overflow { .. } => return fallback }
                 if last == 'h' { return n * 3600u64 }
                 if last == 'm' { return n * 60u64 }
                 return n
             }
-            std.num.parse_u64(t) catch { _ => fallback }
+            std.num.parse_u64(t) ?? fallback
         },
         _ => fallback,
     }
@@ -312,25 +312,25 @@ priv fn parse_duration_secs(v: Option<view codec.JsonVal>, fallback: u64) -> u64
 priv fn parse_duration_ms(v: Option<view codec.JsonVal>, fallback: u64) -> u64 {
     let .Some(val) = v else { return fallback }
     match val {
-        .Num(s) => std.num.parse_u64(s) catch { _ => fallback },
+        .Num(s) => std.num.parse_u64(s) ?? fallback,
         .Str(s) => {
             let t = netutil.ascii_lower(s.trim())
             if t.is_empty() { return fallback }
             if t.ends_with("ms") && t.len() > 2u64 {
                 let raw = std.bytes.of_str(t)
                 let num_s = std.text.from_utf8_slice(raw.view_of()[0u64..raw.len() - 2u64]) catch { std.Malformed { .. } => return fallback }
-                return std.num.parse_u64(num_s) catch { _ => fallback }
+                return std.num.parse_u64(num_s) ?? fallback
             }
             let raw = std.bytes.of_str(t)
             let last = raw[raw.len() - 1u64]
             if last == 's' || last == 'm' || last == 'h' {
                 let num_s = std.text.from_utf8_slice(raw.view_of()[0u64..raw.len() - 1u64]) catch { std.Malformed { .. } => return fallback }
-                let n = std.num.parse_u64(num_s) catch { _ => return fallback }
+                let n = std.num.parse_u64(num_s) catch { std.Malformed { .. } | std.Overflow { .. } => return fallback }
                 if last == 's' { return n * 1000u64 }
                 if last == 'm' { return n * 60_000u64 }
                 if last == 'h' { return n * 3_600_000u64 }
             }
-            std.num.parse_u64(t) catch { _ => fallback }
+            std.num.parse_u64(t) ?? fallback
         },
         _ => fallback,
     }
@@ -339,8 +339,8 @@ priv fn parse_duration_ms(v: Option<view codec.JsonVal>, fallback: u64) -> u64 {
 priv fn parse_json_i64_opt(v: Option<view codec.JsonVal>, fallback: i64) -> i64 {
     let .Some(val) = v else { return fallback }
     match val {
-        .Num(s) => std.num.parse_i64(s) catch { _ => fallback },
-        .Str(s) => std.num.parse_i64(s.trim()) catch { _ => fallback },
+        .Num(s) => std.num.parse_i64(s) ?? fallback,
+        .Str(s) => std.num.parse_i64(s.trim()) ?? fallback,
         _ => fallback,
     }
 }
@@ -523,7 +523,7 @@ priv fn parse_source_entry(name: str, sf: [codec.JsonField]) -> SourceSpec needs
                 joined.push_str(u)
                 joined.push_byte('\n')
             }
-            let text = joined.to_str() catch { std.Malformed { .. } => "" }
+            let text = joined.to_str() ?? ""
             let nodes = parse_uri_lines_to_nodes(
                 text,
                 tag_prefix,
@@ -590,13 +590,11 @@ priv fn parse_source_entry(name: str, sf: [codec.JsonField]) -> SourceSpec needs
 
 priv fn validate_action_source(host_name: str, act: TrustAction, sources: [SourceSpec]) fails { InjectorError } {
     if act is .UseSource(sname) {
-        let found = false
-        for s in sources {
+        let found = for s in sources {
             if s.name == sname {
-                found = true
-                break
+                break true
             }
-        }
+        } else { false }
         if !found {
             fail InjectorError { message: "host '$host_name': references unknown source '$sname'" }
         }
@@ -901,10 +899,9 @@ priv fn finalize_spec(
 
     for h in hosts {
         if !h.squad_uuid.is_empty() {
-            let exists = false
-            for s in needed_squads {
-                if s == h.squad_uuid { exists = true; break }
-            }
+            let exists = for s in needed_squads {
+                if s == h.squad_uuid { break true }
+            } else { false }
             if !exists {
                 needed_squads.push(h.squad_uuid.clone())
             }
@@ -920,13 +917,11 @@ priv fn finalize_spec(
         }
     }
 
-    let has_builtin = false
-    for s in sources {
+    let has_builtin = for s in sources {
         if s.checker_mode is .Builtin {
-            has_builtin = true
-            break
+            break true
         }
-    }
+    } else { false }
 
     InjectorSpec {
         sources: sources,

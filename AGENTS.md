@@ -1,10 +1,11 @@
 # Agent Development Guidelines
 
 ## Toolchain PATH
-Blood is installed under `$HOME/.blood/bin` and may not be on the default non-interactive shell `PATH`. Prefix Blood commands with:
+Pulse uses Blood 0.0.24. On DevBox, select the installed compiler before running Blood commands:
 
 ```bash
-export PATH="$HOME/.blood/bin:$PATH"
+export PATH="$HOME/.blood/toolchains/v0.0.24:$PATH"
+export BLOOD_TOOLCHAIN=local
 ```
 
 Do not search the filesystem for `blood` or probe alternate paths.

@@ -113,9 +113,7 @@ pub fn index_geo_dat(move raw: Vec<u8>, is_site: bool) -> GeoDatFile needs { std
         let .Some(f) = mf else { break }
         if f.number() == 1u32 {
             let payload = f.payload(raw.view_of())
-            let code = scan_entry_code(payload, opts) catch {
-                _ => continue
-            }
+            let .Ok(code) = try scan_entry_code(payload, opts) else { continue }
             if !code.is_empty() {
                 let pend = f.end()
                 let pstart = pend - payload.len
@@ -152,7 +150,7 @@ priv fn decode_domain_with_filter(raw: [u8], opts: proto.Options, attr_filter: s
         } else if f.number() == 2u32 {
             val = r.string(raw, f)?
         } else if f.number() == 3u32 && need_attr {
-            let ak = decode_attr_key(f.payload(raw), opts) catch { _ => "" }
+            let ak = decode_attr_key(f.payload(raw), opts) ?? ""
             if ak == attr_filter {
                 has_attr = true
             }
@@ -196,7 +194,7 @@ priv fn format_geo_cidr(ip: [u8], prefix: u32) -> str {
         b.push_u64(ip[3u64].to_u64())
         b.push_byte('/')
         b.push_u64(prefix.to_u64())
-        return b.to_str() catch { std.Malformed { .. } => "" }
+        return b.to_str() ?? ""
     }
     if ip.len == 16u64 {
         for i in 0u64..8u64 {
@@ -210,7 +208,7 @@ priv fn format_geo_cidr(ip: [u8], prefix: u32) -> str {
         }
         b.push_byte('/')
         b.push_u64(prefix.to_u64())
-        return b.to_str() catch { std.Malformed { .. } => "" }
+        return b.to_str() ?? ""
     }
     ""
 }
@@ -246,11 +244,11 @@ pub fn decode_geosite_category(file: GeoDatFile, cat_spec: str) -> Option<Vec<st
     if at_opt is .Some(at_idx) {
         let bs = std.bytes.of_str(lower)
         cat = std.text.from_utf8_slice(bs.view_of()[0u64..at_idx]) catch { std.Malformed { .. } => return .None }
-        let rest = std.text.from_utf8_slice(bs.view_of()[at_idx + 1u64..bs.len()]) catch { std.Malformed { .. } => "" }
+        let rest = std.text.from_utf8_slice(bs.view_of()[at_idx + 1u64..bs.len()]) ?? ""
         if rest.starts_with("!") {
             negate = true
             let rbs = std.bytes.of_str(rest)
-            attr = std.text.from_utf8_slice(rbs.view_of()[1u64..rbs.len()]) catch { std.Malformed { .. } => "" }
+            attr = std.text.from_utf8_slice(rbs.view_of()[1u64..rbs.len()]) ?? ""
         } else {
             attr = rest
         }
@@ -262,13 +260,12 @@ pub fn decode_geosite_category(file: GeoDatFile, cat_spec: str) -> Option<Vec<st
     }
     let slice = file.raw.view_of()[sp.start..sp.end]
     let opts = proto_dat_opts()
-    let r = proto.Reader.new(slice, opts) catch { _ => return .None }
+    let .Ok(r) = try proto.Reader.new(slice, opts) else { return .None }
     let out: Vec<str> = []
     loop {
-        let mf = r.next(slice) catch { _ => break }
-        let .Some(f) = mf else { break }
+        let .Some(f) = r.next(slice) ?? .None else { break }
         if f.number() == 2u32 {
-            let md = decode_domain_with_filter(f.payload(slice), opts, attr, negate) catch { _ => .None }
+            let md = decode_domain_with_filter(f.payload(slice), opts, attr, negate) ?? .None
             if md is .Some(d) {
                 out.push(move d)
                 if out.len() >= MAX_GEO_RULES_PER_ARRAY {
@@ -291,13 +288,12 @@ pub fn decode_geoip_category(file: GeoDatFile, cat_spec: str) -> Option<Vec<str>
     }
     let slice = file.raw.view_of()[sp.start..sp.end]
     let opts = proto_dat_opts()
-    let r = proto.Reader.new(slice, opts) catch { _ => return .None }
+    let .Ok(r) = try proto.Reader.new(slice, opts) else { return .None }
     let out: Vec<str> = []
     loop {
-        let mf = r.next(slice) catch { _ => break }
-        let .Some(f) = mf else { break }
+        let .Some(f) = r.next(slice) ?? .None else { break }
         if f.number() == 2u32 {
-            let c = decode_cidr_entry(f.payload(slice), opts) catch { _ => "" }
+            let c = decode_cidr_entry(f.payload(slice), opts) ?? ""
             if !c.is_empty() {
                 out.push(move c)
                 if out.len() >= MAX_GEO_RULES_PER_ARRAY {
@@ -331,20 +327,16 @@ priv fn decode_b64_flexible(raw_b64: str) -> Option<Vec<u8>> {
     let has_pad = trimmed.ends_with("=")
     let tbs = std.bytes.of_str(trimmed)
     if has_url {
-        let v1 = std.enc.base64_decode_vec(tbs.view_of(), if has_pad { std.enc.Base64.Url } else { std.enc.Base64.UrlNoPad }) catch {
-            _ => []
-        }
+        let v1 = std.enc.base64_decode_vec(tbs.view_of(), if has_pad { std.enc.Base64.Url } else { std.enc.Base64.UrlNoPad }) ?? []
         if v1.len() > 0u64 {
             return .Some(v1)
         }
     }
-    let v2 = std.enc.base64_decode_vec(tbs.view_of(), if has_pad { std.enc.Base64.Standard } else { std.enc.Base64.StandardNoPad }) catch {
-        _ => []
-    }
+    let v2 = std.enc.base64_decode_vec(tbs.view_of(), if has_pad { std.enc.Base64.Standard } else { std.enc.Base64.StandardNoPad }) ?? []
     if v2.len() > 0u64 {
         return .Some(v2)
     }
-    let v3 = std.enc.base64_decode_vec(tbs.view_of(), std.enc.Base64.UrlNoPad) catch { _ => [] }
+    let v3 = std.enc.base64_decode_vec(tbs.view_of(), std.enc.Base64.UrlNoPad) ?? []
     if v3.len() > 0u64 {
         return .Some(v3)
     }
@@ -377,7 +369,7 @@ pub fn parse_routing_urls(routing_header: str) -> GeoUrls {
         b64_part = std.text.from_utf8_slice(tbs.view_of()[4u64..tbs.len()]) catch { std.Malformed { .. } => return empty }
     }
     let .Some(decoded) = decode_b64_flexible(b64_part) else { return empty }
-    let jdoc = codec.json_parse(decoded.view_of()) catch { _ => return empty }
+    let jdoc = codec.json_parse(decoded.view_of()) catch { codec.JsonParseError { .. } => return empty }
     let .Obj(fields) = jdoc else { return empty }
 
     let gs_url = ""
@@ -421,7 +413,7 @@ pub fn GeoStore.fetch_dat(store: GeoStore, url: str, is_site: bool, now_ns: u64)
         }
         std.Result.Ok((indexed, w))
     }) catch {
-        _ => return .None
+        std.tasks.Cancelled { .. } => return .None
     }
     match res {
         std.Result.Ok(shared_dat) => .Some(shared_dat),
@@ -604,7 +596,7 @@ priv fn expand_geo_list(
         if it is .Str(s) {
             if ascii_starts_with_lower(s, prefix) {
                 let sbs = std.bytes.of_str(s)
-                let cat = std.text.from_utf8_slice(sbs.view_of()[pfx_len..sbs.len()]) catch { std.Malformed { .. } => "" }
+                let cat = std.text.from_utf8_slice(sbs.view_of()[pfx_len..sbs.len()]) ?? ""
                 let expanded: Option<std.sync.Shared<Vec<str>>> = std.sync.Shared.with(sh) { f =>
                     store.lookup_category(url, f, cat, is_site)
                 }

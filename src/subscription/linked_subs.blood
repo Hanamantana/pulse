@@ -34,6 +34,7 @@ pub fn is_format_enabled_for_linked(kind: CoreKind, spec: injector.LinkedSubsSpe
     }
 }
 
+@derive(Copy)
 priv enum SuffixStyle {
     Name,
     Tag,
@@ -113,11 +114,11 @@ pub fn extract_traffic_left_suffix(extra_headers: str) -> str {
             }
         }
         if colon >= bs.len() { continue }
-        let name = std.text.from_utf8_slice(bs.view_of()[0u64..colon]) catch { std.Malformed { .. } => "" }
+        let name = std.text.from_utf8_slice(bs.view_of()[0u64..colon]) ?? ""
         if !netutil.ascii_eq_ignore_case(name.trim(), "traffic-left") {
             continue
         }
-        let val = (std.text.from_utf8_slice(bs.view_of()[colon + 1u64..bs.len()]) catch { std.Malformed { .. } => "" }).trim()
+        let val = (std.text.from_utf8_slice(bs.view_of()[colon + 1u64..bs.len()]) ?? "").trim()
         if val.is_empty() || is_zero_numeric_prefix(val) {
             return ""
         }
@@ -143,8 +144,8 @@ pub fn is_linked_merge_excluded(exclude: [str], short_uuid: str, hwid: str) -> b
             }
         }
         if colon < bs.len() {
-            let eu = (std.text.from_utf8_slice(bs.view_of()[0u64..colon]) catch { std.Malformed { .. } => "" }).trim()
-            let eh = (std.text.from_utf8_slice(bs.view_of()[colon + 1u64..bs.len()]) catch { std.Malformed { .. } => "" }).trim()
+            let eu = (std.text.from_utf8_slice(bs.view_of()[0u64..colon]) ?? "").trim()
+            let eh = (std.text.from_utf8_slice(bs.view_of()[colon + 1u64..bs.len()]) ?? "").trim()
             if eu == short_uuid && !hwid_trimmed.is_empty() && !eh.is_empty() && netutil.ascii_eq_ignore_case(eh, hwid_trimmed) {
                 return true
             }
@@ -878,15 +879,13 @@ pub fn merge_mihomo_linked_with_spec(
                                                 if gtype == "select" && first_select_idx.is_none() {
                                                     first_select_idx = .Some(i)
                                                 }
-                                                let refs_primary = false
-                                                for item in gparr {
+                                                let refs_primary = for item in gparr {
                                                     if item is .Str(s) {
                                                         if primary_names.get_view(s) is .Some(_) {
-                                                            refs_primary = true
-                                                            break
+                                                            break true
                                                         }
                                                     }
-                                                }
+                                                } else { false }
                                                 if refs_primary {
                                                     let name_vals: Vec<codec.JsonVal> = []
                                                     for an in added_names {
@@ -1073,15 +1072,13 @@ pub fn merge_singbox_linked_with_spec(
                     match move sub_taken {
                         .Some(subv) => match move subv {
                             .Arr(subarr) => {
-                                let refs_node = false
-                                for item in subarr {
+                                let refs_node = for item in subarr {
                                     if item is .Str(s) {
                                         if primary_node_tags.get_view(s) is .Some(_) {
-                                            refs_node = true
-                                            break
+                                            break true
                                         }
                                     }
-                                }
+                                } else { false }
                                 if refs_node {
                                     let tag_vals: Vec<codec.JsonVal> = []
                                     for at in added_tags {
@@ -1132,7 +1129,7 @@ priv fn decode_b64_uri_body(raw: [u8]) -> Option<str> {
         return .None
     }
     let decoded = std.enc.base64_decode_vec(std.bytes.of_str(t).view_of(), if t.ends_with("=") { std.enc.Base64.Standard } else { std.enc.Base64.StandardNoPad }) catch {
-        _ => return .None
+        std.Malformed { .. } => return .None
     }
     let dstr = std.text.from_utf8_slice(decoded.view_of()) catch { std.Malformed { .. } => return .None }
     if looks_like_uri_list(dstr) {
@@ -1146,7 +1143,7 @@ priv fn decode_uri_body_lines(raw: [u8]) -> Vec<str> {
     let source_text = match text_opt {
         .Some(s) => s,
         .None => {
-            let plain = std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => "" }
+            let plain = std.text.from_utf8_slice(raw) ?? ""
             if looks_like_uri_list(plain) { plain } else { "" }
         },
     }
@@ -1175,7 +1172,7 @@ priv fn uri_decoded_fragment(line: str) -> str {
     if hash_idx >= bs.len() {
         return ""
     }
-    let raw_frag = std.text.from_utf8_slice(bs.view_of()[hash_idx + 1u64..bs.len()]) catch { std.Malformed { .. } => "" }
+    let raw_frag = std.text.from_utf8_slice(bs.view_of()[hash_idx + 1u64..bs.len()]) ?? ""
     netutil.percent_decode(raw_frag)
 }
 
@@ -1279,7 +1276,7 @@ pub fn merge_linked_doc_with_spec(
             let .Some(proot) = move primary_doc.json else { return ([], false) }
             let ldocs: Vec<(codec.JsonVal, str)> = []
             for li in linked_inputs {
-                let ld = codec.json_parse(li.body.view_of()) catch { _ => continue }
+                let ld = codec.json_parse(li.body.view_of()) catch { codec.JsonParseError { .. } => continue }
                 ldocs.push((move ld, li.traffic_left_suffix.clone()))
             }
             if ldocs.len() == 0u64 { return ([], false) }
@@ -1351,7 +1348,7 @@ pub fn merge_linked_doc_with_spec(
     }
 }
 
-pub fn merge_linked_bodies_with_spec(
+priv fn merge_linked_bodies_with_spec(
     primary_body: [u8],
     linked_inputs: [LinkedSubInput],
     spec: injector.LinkedSubsSpec,
