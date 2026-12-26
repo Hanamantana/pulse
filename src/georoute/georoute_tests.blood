@@ -29,21 +29,20 @@ test "xray_geo_files_ignore_unsupported_fields_and_values" {
 }]
 """
     let root = codec.json_parse(std.bytes.of_str(doc).view_of())?
-    let (site, ip) = xray_geo_file_needs(root, urls)
-    assert !site
-    assert !ip
+    let plan = plan_xray_geo(move root, urls)
+    assert !plan.need_site
+    assert !plan.need_ip
+    assert plan.indices.len() == 0u64
 }
 
 test "xray_geo_files_distinguish_site_and_ip" {
     let urls = GeoUrls { geosite_url: "https://example.com/site", geoip_url: "https://example.com/ip" }
     let routing = "[{}, {\"routing\":{\"rules\":[{\"domain\":[\"plain.net\",\"GeoSite:news\"]}]}}]"
     let dns = "[{\"dns\":{\"servers\":[\"1.1.1.1\",{\"expectIPs\":[\"gEoIP:private\"]}]}}]"
-    let (site, no_ip) = xray_geo_file_needs(codec.json_parse(std.bytes.of_str(routing).view_of())?, urls)
-    assert site
-    assert !no_ip
-    let (no_site, ip) = xray_geo_file_needs(codec.json_parse(std.bytes.of_str(dns).view_of())?, urls)
-    assert !no_site
-    assert ip
+    let site = plan_xray_geo(codec.json_parse(std.bytes.of_str(routing).view_of())?, urls)
+    assert site.need_site && !site.need_ip
+    let ip = plan_xray_geo(codec.json_parse(std.bytes.of_str(dns).view_of())?, urls)
+    assert !ip.need_site && ip.need_ip
 }
 
 test "xray_geo_files_collect_across_profiles_only_for_configured_urls" {
@@ -56,15 +55,29 @@ test "xray_geo_files_collect_across_profiles_only_for_configured_urls" {
 ]
 """
     let root = codec.json_parse(std.bytes.of_str(doc).view_of())?
-    let (site, ip) = xray_geo_file_needs(root, urls)
-    assert site
-    assert ip
-    let (site_only, no_ip) = xray_geo_file_needs(root, GeoUrls { geosite_url: urls.geosite_url, geoip_url: "" })
-    assert site_only
-    assert !no_ip
-    let (no_site, ip_only) = xray_geo_file_needs(root, GeoUrls { geosite_url: "", geoip_url: urls.geoip_url })
-    assert !no_site
-    assert ip_only
+    let both = plan_xray_geo(root.clone(), urls)
+    assert both.need_site && both.need_ip
+    assert both.indices.len() == 2u64
+    assert both.indices[0u64] == 0u64 && both.indices[1u64] == 2u64
+    let site = plan_xray_geo(root.clone(), GeoUrls { geosite_url: urls.geosite_url, geoip_url: "" })
+    assert site.need_site && !site.need_ip
+    let ip = plan_xray_geo(move root, GeoUrls { geosite_url: "", geoip_url: urls.geoip_url })
+    assert !ip.need_site && ip.need_ip
+}
+
+test "xray_geo_plan_keeps_later_profiles_after_both_files_are_needed" {
+    let urls = GeoUrls { geosite_url: "https://example.com/site", geoip_url: "https://example.com/ip" }
+    let doc = """
+[
+  {"routing":{"rules":[{"domain":["geosite:news"],"ip":["geoip:private"]}]}},
+  {"remarks":"plain"},
+  {"dns":{"servers":[{"domains":["geosite:other"]}]}}
+]
+"""
+    let plan = plan_xray_geo(codec.json_parse(std.bytes.of_str(doc).view_of())?, urls)
+    assert plan.need_site && plan.need_ip
+    assert plan.indices.len() == 2u64
+    assert plan.indices[0u64] == 0u64 && plan.indices[1u64] == 2u64
 }
 
 priv fn make_test_geosite_dat() -> Vec<u8> {
@@ -97,8 +110,9 @@ test "georoute_shared_lru_and_skip_unmodified" {
         let sf: Option<std.sync.Shared<GeoDatFile>> = .Some(std.sync.Shared.share(dat_sh))
         let no_ip: Option<std.sync.Shared<GeoDatFile>> = .None
 
+        let urls = GeoUrls { geosite_url: "https://example.com/geosite.dat", geoip_url: "" }
         let (expanded, ch) = expand_xray_doc_geo(
-            move root,
+            plan_xray_geo(move root, urls),
             "https://example.com/geosite.dat",
             sf,
             "",
@@ -131,7 +145,7 @@ test "georoute_shared_lru_and_skip_unmodified" {
 
         // Unmodified doc returns ch == false without altering content
         let (plain_out, plain_ch) = expand_xray_doc_geo(
-            move plain_root,
+            plan_xray_geo(move plain_root, urls),
             "https://example.com/geosite.dat",
             sf,
             "",

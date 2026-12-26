@@ -575,25 +575,37 @@ priv fn profile_needs_geo(prof: codec.JsonVal, has_site: bool, has_ip: bool) -> 
     false
 }
 
-pub fn xray_geo_file_needs(root: codec.JsonVal, urls: GeoUrls) -> (bool, bool) {
-    let check_site = !urls.geosite_url.is_empty()
-    let check_ip = !urls.geoip_url.is_empty()
-    let .Arr(profiles) = root else {
-        return (check_site && profile_needs_geo(root, true, false),
-                check_ip && profile_needs_geo(root, false, true))
-    }
+// Keep the selected indices with the exact root they describe. This moves
+// the expansion pass's profile filter ahead of I/O instead of scanning twice.
+pub struct XrayGeoPlan {
+    pub need_site: bool,
+    pub need_ip: bool,
+    priv root: codec.JsonVal,
+    priv indices: Vec<u64>,
+}
+
+pub fn plan_xray_geo(move root: codec.JsonVal, urls: GeoUrls) -> XrayGeoPlan {
+    let site = !urls.geosite_url.is_empty()
+    let ip = !urls.geoip_url.is_empty()
+    let indices: Vec<u64> = []
     let need_site = false
     let need_ip = false
-    for profile in profiles {
-        if check_site && !need_site {
-            need_site = profile_needs_geo(profile, true, false)
+    if root is .Arr(profiles) {
+        for i in 0u64..profiles.len() {
+            if !profile_needs_geo(profiles[i], site, ip) { continue }
+            indices.push(i)
+            if site && !need_site {
+                need_site = !ip || profile_needs_geo(profiles[i], true, false)
+            }
+            if ip && !need_ip {
+                need_ip = !site || profile_needs_geo(profiles[i], false, true)
+            }
         }
-        if check_ip && !need_ip {
-            need_ip = profile_needs_geo(profile, false, true)
-        }
-        if (!check_site || need_site) && (!check_ip || need_ip) { break }
+    } else {
+        need_site = site && profile_needs_geo(root, true, false)
+        need_ip = ip && profile_needs_geo(root, false, true)
     }
-    (need_site, need_ip)
+    XrayGeoPlan { need_site: need_site, need_ip: need_ip, root: move root, indices: move indices }
 }
 
 priv fn expand_geo_list(
@@ -776,25 +788,21 @@ priv fn expand_profile_geo(
 }
 
 pub fn expand_xray_doc_geo(
-    move root: codec.JsonVal,
+    move plan: XrayGeoPlan,
     site_url: str,
     site_file: Option<std.sync.Shared<GeoDatFile>>,
     ip_url: str,
     ip_file: Option<std.sync.Shared<GeoDatFile>>,
     store: GeoStore,
 ) -> (codec.JsonVal, bool) {
-    let has_site = site_file.is_some()
-    let has_ip = ip_file.is_some()
-    if !has_site && !has_ip {
+    let XrayGeoPlan { root, indices, .. } = move plan
+    if site_file.is_none() && ip_file.is_none() {
         return (root, false)
     }
     match move root {
         .Arr(items) => {
             let changed = false
-            for i in 0u64..items.len() {
-                if !profile_needs_geo(items[i], has_site, has_ip) {
-                    continue
-                }
+            for i in indices {
                 let item = std.mem.replace(mut items[i], codec.JsonVal.Null)
                 let (ep, ch) = expand_profile_geo(move item, site_url, site_file, ip_url, ip_file, store)
                 if ch { changed = true }
@@ -802,12 +810,7 @@ pub fn expand_xray_doc_geo(
             }
             (codec.JsonVal.Arr(items), changed)
         },
-        .Obj(fs) => {
-            if !profile_fields_need_geo(fs.view_of(), has_site, has_ip) {
-                return (codec.JsonVal.Obj(fs), false)
-            }
-            expand_profile_geo(codec.JsonVal.Obj(fs), site_url, site_file, ip_url, ip_file, store)
-        },
+        .Obj(fs) => expand_profile_geo(codec.JsonVal.Obj(fs), site_url, site_file, ip_url, ip_file, store),
         other => (other, false),
     }
 }
