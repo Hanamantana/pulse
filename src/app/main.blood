@@ -164,9 +164,12 @@ pub fn main() -> u8 {
                             wp.run()
                         }
                         let pt: std.tasks.Task<(), std.tasks.NoError> = fork {
-                            let ist = istore_for_prober.share()
-                            let sf = stop_flag.share()
-                            prober.run_prober_loop(xray_bin.clone(), info_enabled, move ist, move sf)
+                            // Even an empty file can gain a builtin checker on hot reload.
+                            if istore_for_prober.has_file {
+                                let ist = istore_for_prober.share()
+                                let sf = stop_flag.share()
+                                prober.run_prober_loop(xray_bin.clone(), info_enabled, move ist, move sf)
+                            }
                         }
                         let mt: std.tasks.Task<(), std.tasks.NoError> = fork {
                             if metrics_port > 0u16 {
