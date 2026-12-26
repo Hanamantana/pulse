@@ -1,6 +1,12 @@
 variable "PULSE_IMAGE" {}
-variable "PULSE_VERSION" {}
 variable "GITHUB_REPOSITORY" {}
+
+variable "PULSE_VERSION" {
+  validation {
+    condition     = PULSE_VERSION != "slim"
+    error_message = "The slim tag is reserved for the rolling slim image."
+  }
+}
 
 # BuildKit shares the Dockerfile's builder stage across all three exports.
 group "release" {
