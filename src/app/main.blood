@@ -82,6 +82,7 @@ pub fn main() -> u8 {
                 }
             }
 
+            let info_enabled = cfg.info_enabled()
             let listen_ip = cfg.listen_ip
             let listen_port = cfg.listen_port
             let listen_raw = cfg.listen_raw.clone()
@@ -91,7 +92,7 @@ pub fn main() -> u8 {
             let metrics_raw = cfg.metrics_listen_raw.clone()
 
             let (warm_srcs, warm_nodes) = istore.warm_all(std.sys.Clock.now())
-            if warm_srcs > 0u64 {
+            if info_enabled && warm_srcs > 0u64 {
                 log_json_info("injectors_warm", "loaded ${warm_srcs} source(s), ${warm_nodes} node(s)")
             }
 
@@ -126,7 +127,9 @@ pub fn main() -> u8 {
             }
             defer http.WorkerPool.release(move pool)
 
-            log_json_info("listen", "http://$listen_raw")
+            if info_enabled {
+                log_json_info("listen", "http://$listen_raw")
+            }
 
             let opts = http.ServeOptions {
                 addr: listen_ip,
@@ -163,7 +166,7 @@ pub fn main() -> u8 {
                         let pt: std.tasks.Task<(), std.tasks.NoError> = fork {
                             let ist = istore_for_prober.share()
                             let sf = stop_flag.share()
-                            prober.run_prober_loop(xray_bin.clone(), move ist, move sf)
+                            prober.run_prober_loop(xray_bin.clone(), info_enabled, move ist, move sf)
                         }
                         let mt: std.tasks.Task<(), std.tasks.NoError> = fork {
                             if metrics_port > 0u16 {
@@ -173,6 +176,7 @@ pub fn main() -> u8 {
                                     metrics_ip,
                                     metrics_port,
                                     metrics_raw.clone(),
+                                    info_enabled,
                                     move pr,
                                     move sf,
                                 )

@@ -183,6 +183,7 @@ pub fn run_metrics_server(
     ip: u32,
     port: u16,
     listen_raw: str,
+    info_enabled: bool,
     move probe_results: std.sync.Shared<std.sync.Mutex<Vec<injector.ProbeSourceResult>>>,
     move stop_sh: std.sync.Shared<std.sync.WaitFlag>,
 ) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } {
@@ -210,8 +211,10 @@ pub fn run_metrics_server(
         },
         std.Result.Ok(listener) => {
             std.sys.Net.set_nonblocking(listener, true) catch { _ => () }
-            let url_s = "http://${listen_raw}/metrics"
-            std.sys.Stdio.eprintln("{\"level\":\"info\",\"event\":\"metrics_listen\",\"detail\":${std.json.encode(url_s)}}")
+            if info_enabled {
+                let url_s = "http://${listen_raw}/metrics"
+                std.sys.Stdio.eprintln("{\"level\":\"info\",\"event\":\"metrics_listen\",\"detail\":${std.json.encode(url_s)}}")
+            }
             loop {
                 let stopped = std.sync.Shared.with(stop_sh) { sf => sf.is_set() }
                 if stopped {

@@ -53,6 +53,10 @@ pub struct Config {
     pub sub_cache_breaker_secs: u64,
 }
 
+pub fn Config.info_enabled(cfg: Config) -> bool {
+    cfg.log_level != "warn" && cfg.log_level != "error"
+}
+
 priv fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
     if std.sys.Env.var(name) is .Some(v) {
         let t = v.trim()
