@@ -46,6 +46,20 @@ test "linked_subs_merge_all_formats" {
     }
 }
 
+// Read only the objects in the specified array, not nested references or providers.
+priv fn object_labels(doc: codec.JsonVal, array_key: str, label: str) -> Vec<str> {
+    let .Obj(root) = doc else { return [] }
+    let .Some(.Arr(items)) = codec.json_obj_get(root.view_of(), array_key) else { return [] }
+    let labels: Vec<str> = []
+    for item in items {
+        let .Obj(fields) = item else { return [] }
+        let .Some(value) = codec.json_obj_get_str(fields.view_of(), label) else { return [] }
+        labels.push(value)
+    }
+    labels
+}
+
+@tag("good")
 test "linked_subs_merge_mihomo_direct_fallback_and_inline_providers" {
     provide { std.sys.Host } {
         let sp = enabled_linked_spec()
@@ -59,16 +73,22 @@ test "linked_subs_merge_mihomo_direct_fallback_and_inline_providers" {
         let (m1, ch1) = merge_mihomo_linked_with_spec(move p_direct, ldocs.view_of(), sp.clone(), drops.view_of(), empty.view_of())
         assert ch1
         let s1 = codec.json_stringify_str(m1)
-        assert s1.contains("\"n1 (2)\"")
-        assert s1.contains("\"n2\"")
-        assert s1.contains("\"AUTO (2)\"")
-        assert s1.contains("\"dialer-proxy\":\"n1 (2)\"")
+        assert object_labels(m1, "proxies", "name") == ["n1", "Reserve", "n1 (2)", "n2", "AUTO (2)"]
+        let .Obj(root) = m1 else { assert false; return () }
+        let .Some(.Arr(groups)) = codec.json_obj_get(root.view_of(), "proxy-groups") else { assert false; return () }
+        assert groups.len() == 2u64
+        let .Obj(auto) = groups[0] else { assert false; return () }
+        let .Obj(direct) = groups[1] else { assert false; return () }
+        let .Some(.Arr(auto_names)) = codec.json_obj_get(auto.view_of(), "proxies") else { assert false; return () }
+        let .Some(.Arr(direct_names)) = codec.json_obj_get(direct.view_of(), "proxies") else { assert false; return () }
+        assert auto_names == [.Str("n1"), .Str("n1 (2)"), .Str("n2"), .Str("AUTO (2)")]
+        assert direct_names == [.Str("DIRECT")]
         // Duplicate dropped anchor "Reserve" was skipped (no "Reserve (2)"!)
         assert !s1.contains("Reserve (2)")
         assert s1.contains("\"all\":{\"type\":\"inline\",\"payload\":[{\"name\":\"n1\",\"type\":\"vless\"},{\"name\":\"n1 (2)\",\"type\":\"vless\"},{\"name\":\"n2\",\"type\":\"vless\",\"dialer-proxy\":\"n1 (2)\"},{\"name\":\"AUTO (2)\",\"type\":\"vless\"}]}")
         assert s1.contains("\"warp_only\":{\"type\":\"inline\",\"payload\":[{\"name\":\"WARP\",\"type\":\"wireguard\"}]}")
 
-        // Inline-only Mihomo YAML classification + merging
+        // An inline-only document must reach the Mihomo merger.
         let inline_yaml = std.bytes.of_str("proxy-providers:\n  sub:\n    type: inline\n    payload:\n      - name: p1\n        type: vless\n")
         let cl = classify_body(inline_yaml.view_of())
         assert cl.kind is .Mihomo
@@ -98,6 +118,7 @@ test "linked_subs_merge_mihomo_direct_fallback_and_inline_providers" {
     }
 }
 
+@tag("good")
 test "linked_subs_xray_hosts_outbounds_chains_and_drop_anchors" {
     provide { std.sys.Host } {
         let sp = enabled_linked_spec()
@@ -126,8 +147,7 @@ test "linked_subs_xray_hosts_outbounds_chains_and_drop_anchors" {
         assert !main_s.contains("secret-node")
         assert !l1_s.contains("DropMe")
         // Main received relay-2 and proxy-2 with chain references rewritten to relay-2!
-        assert main_s.contains("\"tag\":\"relay-2\"")
-        assert main_s.contains("\"tag\":\"proxy-2\"")
+        assert object_labels(items[1], "outbounds", "tag") == ["relay", "proxy", "relay-2", "proxy-2"]
         assert main_s.contains("\"proxySettings\":{\"tag\":\"relay-2\"}")
         assert main_s.contains("\"dialerProxy\":\"relay-2\"")
         assert !main_s.contains("tpl-vnext")

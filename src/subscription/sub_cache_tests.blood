@@ -143,6 +143,7 @@ test "sub_cache_breaker_and_remove" {
     assert sc.lookup("revoked", t0 + 3u64 * sec) is .Miss
 }
 
+@tag("good")
 test "sub_cache_try_serve_and_serve_stale" {
     let cfg = test_cache_cfg(1_048_576u64, 60u64, 300u64, 10u64)
     let sc = SubCache.new(cfg) catch { _ => { assert false; return () } }
@@ -235,9 +236,5 @@ test "filter_upstream_headers_zero_alloc_ci" {
     ]
     let (ct, extra) = filter_upstream_headers(hdrs.view_of(), false)
     assert ct == "application/json"
-    assert extra.contains("Profile-Title: MySub\r\n")
-    assert !extra.contains("CONTENT-LENGTH")
-    assert !extra.contains("Content-Encoding")
-    assert !extra.contains("Transfer-Encoding")
-    assert !extra.contains("Connection")
+    assert extra == "Profile-Title: MySub\r\n"
 }

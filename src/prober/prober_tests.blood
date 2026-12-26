@@ -55,6 +55,8 @@ hosts:
     }
 }
 
+// Regression: hashing a non-empty topology used to trap on integer overflow.
+@tag("good")
 test "build_xray_probe_config_and_hash" {
     let ob1 = codec.JsonVal.Raw("{\"tag\":\"proxy-wl-1\",\"protocol\":\"vless\",\"settings\":{\"vnext\":[{\"address\":\"1.2.3.4\",\"port\":443,\"users\":[{\"id\":\"11111111-1111-1111-1111-111111111111\",\"encryption\":\"none\"}]}]},\"streamSettings\":{\"security\":\"reality\"}}")
     let ob2 = codec.JsonVal.Raw("{\"tag\":\"proxy-wl-2\",\"protocol\":\"trojan\",\"settings\":{\"servers\":[{\"address\":\"5.6.7.8\",\"port\":8443,\"password\":\"secret\"}]},\"streamSettings\":{\"security\":\"tls\"}}")
