@@ -81,6 +81,8 @@ pub struct PanelCache {
     pub subpage_configs: cache.Loading<str, ParsedSubpageConfig, PanelError>,
 }
 
+pub const USER_METADATA_TTL_NS: u64 = 5_000_000_000u64
+
 priv fn default_panel_loading_cfg() -> cache.Loading.Config {
     cache.Loading.Config {
         max_entries: 4096u64,
@@ -92,11 +94,22 @@ priv fn default_panel_loading_cfg() -> cache.Loading.Config {
     }
 }
 
+priv fn user_metadata_loading_cfg() -> cache.Loading.Config {
+    cache.Loading.Config {
+        max_entries: 4096u64,
+        policy: cache.Policy.Lru,
+        ttl_ns: USER_METADATA_TTL_NS,
+        stale_ns: 0u64,
+        retry_ns: 0u64,
+        refresh_queue: 16u64,
+    }
+}
+
 pub fn PanelCache.new(cfg: config.Config) -> PanelCache fails { PanelError } {
     let users = cache.Loading.new<str, UserDetails, PanelError>(default_panel_loading_cfg()) catch {
         _ => fail PanelError { message: "failed to init users cache" }
     }
-    let linked_ids = cache.Loading.new<str, LinkedIds, PanelError>(default_panel_loading_cfg()) catch {
+    let linked_ids = cache.Loading.new<str, LinkedIds, PanelError>(user_metadata_loading_cfg()) catch {
         _ => {
             users.close(); cache.Loading.release(move users)
             fail PanelError { message: "failed to init linked_ids cache" }
@@ -646,6 +659,63 @@ pub fn panel_fetch_subpage_config(cfg: config.Config, config_uuid: str) -> Vec<u
     panel_auth_get(cfg, "/api/subscription-page-configs/$escaped", 2_097_152u64)?
 }
 
+priv fn PanelCache.get_user_shared(
+    pc: PanelCache,
+    short_uuid: str,
+    now_ns: u64,
+) -> Option<std.sync.Shared<UserDetails>> needs { http.Client } {
+    let cfg_sh = pc.cfg.share()
+    let su_c = short_uuid.clone()
+    let res = pc.users.get(short_uuid.clone(), now_ns, { _k =>
+        std.sync.Shared.with(cfg_sh) { c =>
+            let u = panel_fetch_user_details(c, su_c.clone()) catch {
+                e => return std.Result.Err(e)
+            }
+            std.Result.Ok(u)
+        }
+    }) catch {
+        std.tasks.Cancelled { .. } => {
+            std.sync.Shared.release(move cfg_sh)
+            return .None
+        }
+    }
+    std.sync.Shared.release(move cfg_sh)
+    match res {
+        std.Result.Ok(sh) => .Some(move sh),
+        std.Result.Err(_) => .None,
+    }
+}
+
+priv fn PanelCache.get_user_metadata_shared(
+    pc: PanelCache,
+    user_id: i64,
+    now_ns: u64,
+) -> Option<std.sync.Shared<LinkedIds>> needs { http.Client, std.sys.Random } {
+    if user_id <= 0i64 {
+        return .None
+    }
+    let cfg_sh = pc.cfg.share()
+    let key = "$user_id"
+    let res = pc.linked_ids.get(key, now_ns, { _k =>
+        std.sync.Shared.with(cfg_sh) { c =>
+            let meta = panel_fetch_linked_ids(c, user_id) catch {
+                e => return std.Result.Err(e)
+            }
+            std.Result.Ok(meta)
+        }
+    }) catch {
+        std.tasks.Cancelled { .. } => {
+            std.sync.Shared.release(move cfg_sh)
+            return .None
+        }
+    }
+    std.sync.Shared.release(move cfg_sh)
+    match res {
+        std.Result.Ok(sh) => .Some(move sh),
+        std.Result.Err(_) => .None,
+    }
+}
+
 pub fn PanelCache.check_user_access(
     pc: PanelCache,
     short_uuid: str,
@@ -654,62 +724,50 @@ pub fn PanelCache.check_user_access(
     now_ns: u64,
 ) -> UserAccessInfo needs { http.Client, std.sys.Random } {
     let empty = UserAccessInfo { matched_squads: [], trust_code: "", trust_level: 0i64, linked_ids: .None }
-    let cfg_sh = pc.cfg.share()
-    let su_c = short_uuid.clone()
-    let res = pc.users.get(short_uuid.clone(), now_ns, { _k =>
-        std.sync.Shared.with(cfg_sh) { c =>
-            let u = panel_fetch_user_details(c, su_c.clone()) catch {
-                e => return std.Result.Err(e)
-            }
-            if u.id > 0i64 {
-                let meta = panel_fetch_linked_ids(c, u.id)
-                    ?? LinkedIds { ids: [], blocked_hwids: [], trust_code: "", trust_level: 0i64 }
-                u.linked_ids = meta.ids
-                u.blocked_hwids = meta.blocked_hwids
-                u.trust_code = meta.trust_code
-                u.trust_level = meta.trust_level
-            }
-            std.Result.Ok(u)
-        }
-    }) catch {
-        std.tasks.Cancelled { .. } => {
-            std.sync.Shared.release(move cfg_sh)
-            return empty
-        }
+    let .Some(u_sh) = pc.get_user_shared(short_uuid, now_ns) else {
+        return empty
     }
-    std.sync.Shared.release(move cfg_sh)
-    match res {
-        std.Result.Ok(sh) => {
-            let info = std.sync.Shared.with(sh) { u =>
-                let matched: Vec<str> = []
-                if needed_squads.len > 0u64 {
-                    for want in needed_squads {
-                        for have in u.internal_squad_uuids {
-                            if have == want {
-                                matched.push(want.clone())
-                                break
-                            }
-                        }
+    let (user_id, matched) = std.sync.Shared.with(u_sh) { u =>
+        let matched: Vec<str> = []
+        if needed_squads.len > 0u64 {
+            for want in needed_squads {
+                for have in u.internal_squad_uuids {
+                    if have == want {
+                        matched.push(want.clone())
+                        break
                     }
                 }
-                let linked_opt: Option<Vec<i64>> = if u.linked_ids.len() > 0u64 {
-                    .Some(u.linked_ids.clone())
-                } else {
-                    .None
-                }
-                let tc = if need_trust { u.trust_code.clone() } else { "" }
-                let tl = if need_trust { u.trust_level } else { 0i64 }
-                UserAccessInfo {
-                    matched_squads: matched,
-                    trust_code: tc,
-                    trust_level: tl,
-                    linked_ids: linked_opt,
-                }
             }
-            std.sync.Shared.release(move sh)
-            info
-        },
-        std.Result.Err(_) => empty,
+        }
+        (u.id, matched)
+    }
+    std.sync.Shared.release(move u_sh)
+
+    let linked_opt: Option<Vec<i64>> = .None
+    let tc = ""
+    let tl = 0i64
+    if pc.get_user_metadata_shared(user_id, now_ns) is .Some(m_sh) {
+        let (l_opt, meta_tc, meta_tl) = std.sync.Shared.with(m_sh) { meta =>
+            let lo: Option<Vec<i64>> = if meta.ids.len() > 0u64 {
+                .Some(meta.ids.clone())
+            } else {
+                .None
+            }
+            let c_str = if need_trust { meta.trust_code.clone() } else { "" }
+            let c_lvl = if need_trust { meta.trust_level } else { 0i64 }
+            (lo, c_str, c_lvl)
+        }
+        std.sync.Shared.release(move m_sh)
+        linked_opt = l_opt
+        tc = meta_tc
+        tl = meta_tl
+    }
+
+    UserAccessInfo {
+        matched_squads: matched,
+        trust_code: tc,
+        trust_level: tl,
+        linked_ids: linked_opt,
     }
 }
 
@@ -722,105 +780,48 @@ pub fn PanelCache.is_user_hwid_blocked(
     if hwid.trim().is_empty() {
         return false
     }
-    let cfg_sh = pc.cfg.share()
-    let su_c = short_uuid.clone()
-    let res = pc.users.get(short_uuid.clone(), now_ns, { _k =>
-        std.sync.Shared.with(cfg_sh) { c =>
-            let u = panel_fetch_user_details(c, su_c.clone()) catch {
-                e => return std.Result.Err(e)
-            }
-            if u.id > 0i64 {
-                let meta = panel_fetch_linked_ids(c, u.id)
-                    ?? LinkedIds { ids: [], blocked_hwids: [], trust_code: "", trust_level: 0i64 }
-                u.linked_ids = meta.ids
-                u.blocked_hwids = meta.blocked_hwids
-                u.trust_code = meta.trust_code
-                u.trust_level = meta.trust_level
-            }
-            std.Result.Ok(u)
-        }
-    }) catch {
-        std.tasks.Cancelled { .. } => {
-            std.sync.Shared.release(move cfg_sh)
-            return false
-        }
+    let .Some(u_sh) = pc.get_user_shared(short_uuid, now_ns) else {
+        return false
     }
-    std.sync.Shared.release(move cfg_sh)
-    match res {
-        std.Result.Ok(sh) => {
-            let blocked = std.sync.Shared.with(sh) { u =>
-                is_hwid_blocked(u.blocked_hwids.view_of(), hwid)
-            }
-            std.sync.Shared.release(move sh)
-            blocked
-        },
-        std.Result.Err(_) => false,
+    let user_id = std.sync.Shared.with(u_sh) { u => u.id }
+    std.sync.Shared.release(move u_sh)
+    let .Some(m_sh) = pc.get_user_metadata_shared(user_id, now_ns) else {
+        return false
     }
+    let blocked = std.sync.Shared.with(m_sh) { meta =>
+        is_hwid_blocked(meta.blocked_hwids.view_of(), hwid)
+    }
+    std.sync.Shared.release(move m_sh)
+    blocked
 }
 
 pub fn PanelCache.get_user_details(pc: PanelCache, _cfg: config.Config, short_uuid: str, now_ns: u64) -> Option<UserDetails> needs { http.Client, std.sys.Random } {
-    let cfg_sh = pc.cfg.share()
-    let su_c = short_uuid.clone()
-    let res = pc.users.get(short_uuid.clone(), now_ns, { _k =>
-        std.sync.Shared.with(cfg_sh) { c =>
-            let u = panel_fetch_user_details(c, su_c.clone()) catch {
-                e => return std.Result.Err(e)
+    let .Some(u_sh) = pc.get_user_shared(short_uuid, now_ns) else {
+        return .None
+    }
+    let out = std.sync.Shared.with(u_sh) { u => u.clone() }
+    std.sync.Shared.release(move u_sh)
+    if out.id > 0i64 {
+        if pc.get_user_metadata_shared(out.id, now_ns) is .Some(m_sh) {
+            std.sync.Shared.with(m_sh) { meta =>
+                out.linked_ids = meta.ids.clone()
+                out.blocked_hwids = meta.blocked_hwids.clone()
+                out.trust_code = meta.trust_code.clone()
+                out.trust_level = meta.trust_level
             }
-            if u.id > 0i64 {
-                let meta = panel_fetch_linked_ids(c, u.id)
-                    ?? LinkedIds { ids: [], blocked_hwids: [], trust_code: "", trust_level: 0i64 }
-                u.linked_ids = meta.ids
-                u.blocked_hwids = meta.blocked_hwids
-                u.trust_code = meta.trust_code
-                u.trust_level = meta.trust_level
-            }
-            std.Result.Ok(u)
-        }
-    }) catch {
-        std.tasks.Cancelled { .. } => {
-            std.sync.Shared.release(move cfg_sh)
-            return .None
+            std.sync.Shared.release(move m_sh)
         }
     }
-    std.sync.Shared.release(move cfg_sh)
-    match res {
-        std.Result.Ok(sh) => {
-            let out = std.sync.Shared.with(sh) { u => u.clone() }
-            std.sync.Shared.release(move sh)
-            .Some(out)
-        },
-        std.Result.Err(_) => .None,
-    }
+    .Some(out)
 }
 
 pub fn PanelCache.get_linked_ids(pc: PanelCache, _cfg: config.Config, user_id: i64, now_ns: u64) -> Vec<i64> needs { http.Client, std.sys.Random } {
-    if user_id <= 0i64 {
+    let .Some(m_sh) = pc.get_user_metadata_shared(user_id, now_ns) else {
         return []
     }
-    let cfg_sh = pc.cfg.share()
-    let key = "$user_id"
-    let res = pc.linked_ids.get(key, now_ns, { _k =>
-        std.sync.Shared.with(cfg_sh) { c =>
-            let l = panel_fetch_linked_ids(c, user_id) catch {
-                e => return std.Result.Err(e)
-            }
-            std.Result.Ok(l)
-        }
-    }) catch {
-        std.tasks.Cancelled { .. } => {
-            std.sync.Shared.release(move cfg_sh)
-            return []
-        }
-    }
-    std.sync.Shared.release(move cfg_sh)
-    match res {
-        std.Result.Ok(sh) => {
-            let out = std.sync.Shared.with(sh) { l => l.ids.clone() }
-            std.sync.Shared.release(move sh)
-            out
-        },
-        std.Result.Err(_) => [],
-    }
+    let out = std.sync.Shared.with(m_sh) { l => l.ids.clone() }
+    std.sync.Shared.release(move m_sh)
+    out
 }
 
 pub fn PanelCache.get_user_by_id(pc: PanelCache, _cfg: config.Config, user_id: i64, now_ns: u64) -> Option<LinkedUserRef> needs { http.Client } {

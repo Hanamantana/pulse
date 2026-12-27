@@ -84,3 +84,142 @@ test "parse_subpage_config_templates_wrapped_and_unwrapped" {
     assert c2.title == "DirectTitle"
     assert c2.tv_enabled
 }
+
+priv fn test_panel_config() -> config.Config {
+    config.Config {
+        remnawave_url: "http://panel.test",
+        remnawave_token: "test-token",
+        listen_ip: 0x7f000001u32,
+        listen_port: 4000u16,
+        listen_raw: "127.0.0.1:4000",
+        trusted_proxies: [],
+        log_level: "error",
+        expose_json: true,
+        merge_linked_subs: false,
+        injectors_file: "",
+        subpage_config_uuid: "",
+        page_template_file: "",
+        page_title: "Subscription",
+        tv_base_url: "",
+        xray_bin: "",
+        metrics_listen_raw: "",
+        metrics_listen_ip: 0u32,
+        metrics_listen_port: 0u16,
+        sub_cache_max_bytes: 0u64,
+        sub_cache_ttl_secs: 60u64,
+        sub_cache_stale_tti_secs: 86_400u64,
+        sub_cache_breaker_secs: 10u64,
+    }
+}
+
+priv fn count_requests_containing(reqs: [http.ClientRequest], needle: str) -> u64 {
+    let n = 0u64
+    for r in reqs {
+        if r.url.contains(needle) {
+            n += 1u64
+        }
+    }
+    n
+}
+
+test "blocked_hwids_refreshes_after_short_ttl_without_stale" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let user_json = "{\"response\":{\"id\":42,\"shortUuid\":\"sub-1\",\"status\":\"ACTIVE\",\"activeInternalSquads\":[{\"uuid\":\"sq-1\"}]}}"
+        http.ClientStubCtrl.on_get("/api/users/by-short-uuid/sub-1", 200u16, user_json)
+        http.ClientStubCtrl.on_get("/api/metadata/user/42", 200u16, "{\"response\":{\"metadata\":{\"blocked_hwids\":[]}}}")
+
+        let pc = PanelCache.new(test_panel_config()) catch { _ => { assert false; return () } }
+        let t0 = 10_000_000_000u64
+
+        assert !pc.is_user_hwid_blocked("sub-1", "E8B8-71B2", t0)
+        let reqs1 = http.ClientStubCtrl.requests()
+        assert count_requests_containing(reqs1.view_of(), "/api/users/by-short-uuid/sub-1") == 1u64
+        assert count_requests_containing(reqs1.view_of(), "/api/metadata/user/42") == 1u64
+
+        // Device gets blocked in Remnawave metadata.
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get("/api/users/by-short-uuid/sub-1", 200u16, user_json)
+        http.ClientStubCtrl.on_get("/api/metadata/user/42", 200u16, "{\"response\":{\"metadata\":{\"blocked_hwids\":[{\"hwid\":\"E8B8-71B2\",\"blocked_by\":\"user\"}]}}}")
+
+        // Within the 5s metadata TTL, the cached metadata entry is served without hitting the panel.
+        assert !pc.is_user_hwid_blocked("sub-1", "E8B8-71B2", t0 + 2_000_000_000u64)
+        let reqs2 = http.ClientStubCtrl.requests()
+        assert count_requests_containing(reqs2.view_of(), "/api/metadata/user/42") == 1u64
+
+        // Once the 5s TTL expires, there is no stale-while-revalidate window: the very next request
+        // fetches fresh metadata synchronously and blocks the HWID while keeping user details cached.
+        assert pc.is_user_hwid_blocked("sub-1", "e8b8-71b2", t0 + USER_METADATA_TTL_NS)
+        let reqs3 = http.ClientStubCtrl.requests()
+        assert count_requests_containing(reqs3.view_of(), "/api/users/by-short-uuid/sub-1") == 1u64
+        assert count_requests_containing(reqs3.view_of(), "/api/metadata/user/42") == 2u64
+
+        PanelCache.close(move pc)
+    }
+}
+
+test "blocked_hwids_does_not_cache_metadata_fetch_errors" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let user2_json = "{\"response\":{\"id\":77,\"shortUuid\":\"sub-2\",\"status\":\"ACTIVE\",\"activeInternalSquads\":[]}}"
+        http.ClientStubCtrl.on_get("/api/users/by-short-uuid/sub-2", 200u16, user2_json)
+        http.ClientStubCtrl.on_get("/api/metadata/user/77", 500u16, "internal error")
+
+        let pc = PanelCache.new(test_panel_config()) catch { _ => { assert false; return () } }
+        let t0 = 20_000_000_000u64
+
+        // HTTP 500 on metadata must fail open for this request without caching empty blocked_hwids.
+        assert !pc.is_user_hwid_blocked("sub-2", "E8B8-71B2", t0)
+
+        // Immediately after recovery (1ms later), the next request must retry metadata and block.
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get("/api/users/by-short-uuid/sub-2", 200u16, user2_json)
+        http.ClientStubCtrl.on_get("/api/metadata/user/77", 200u16, "{\"response\":{\"metadata\":{\"blocked_hwids\":[\"E8B8-71B2\"]}}}")
+        assert pc.is_user_hwid_blocked("sub-2", "E8B8-71B2", t0 + 1_000_000u64)
+
+        // Same for transport/timeout errors on metadata.
+        let user3_json = "{\"response\":{\"id\":88,\"shortUuid\":\"sub-3\",\"status\":\"ACTIVE\",\"activeInternalSquads\":[]}}"
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get("/api/users/by-short-uuid/sub-3", 200u16, user3_json)
+        http.ClientStubCtrl.on_error(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/api/metadata/user/88" },
+            http.RequestError.Timeout { phase: http.TimeoutPhase.Total },
+        )
+        assert !pc.is_user_hwid_blocked("sub-3", "E8B8-71B2", t0)
+
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get("/api/users/by-short-uuid/sub-3", 200u16, user3_json)
+        http.ClientStubCtrl.on_get("/api/metadata/user/88", 200u16, "{\"response\":{\"metadata\":{\"blocked_hwids\":[\"E8B8-71B2\"]}}}")
+        assert pc.is_user_hwid_blocked("sub-3", "E8B8-71B2", t0 + 1_000_000u64)
+
+        PanelCache.close(move pc)
+    }
+}
+
+test "check_user_access_and_hwid_check_share_user_and_metadata_caches" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let user_json = "{\"response\":{\"id\":91,\"shortUuid\":\"sub-share\",\"status\":\"ACTIVE\",\"activeInternalSquads\":[{\"uuid\":\"sq-a\"}]}}"
+        let meta_json = "{\"response\":{\"metadata\":{\"rwp_trust\":\"trusted\",\"rwp_trust_level\":3,\"linked_subs\":[101],\"blocked_hwids\":[\"BAD-1\"]}}}"
+        http.ClientStubCtrl.on_get("/api/users/by-short-uuid/sub-share", 200u16, user_json)
+        http.ClientStubCtrl.on_get("/api/metadata/user/91", 200u16, meta_json)
+
+        let pc = PanelCache.new(test_panel_config()) catch { _ => { assert false; return () } }
+        let t0 = 30_000_000_000u64
+
+        assert !pc.is_user_hwid_blocked("sub-share", "GOOD-1", t0)
+        assert pc.is_user_hwid_blocked("sub-share", "BAD-1", t0)
+
+        let needed: Vec<str> = ["sq-a", "sq-b"]
+        let acc = pc.check_user_access("sub-share", needed.view_of(), true, t0)
+        assert acc.matched_squads.len() == 1u64
+        assert acc.matched_squads[0u64] == "sq-a"
+        assert acc.trust_code == "trusted"
+        assert acc.trust_level == 3i64
+        assert acc.linked_ids is .Some(_)
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert count_requests_containing(reqs.view_of(), "/api/users/by-short-uuid/sub-share") == 1u64
+        assert count_requests_containing(reqs.view_of(), "/api/metadata/user/91") == 1u64
+
+        PanelCache.close(move pc)
+    }
+}
