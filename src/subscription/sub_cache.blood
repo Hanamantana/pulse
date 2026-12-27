@@ -10,6 +10,7 @@ pub struct CachedSubEntry {
     pub gzip_body: Vec<u8>,
     pub raw_len: u64,
     pub fetched_ns: u64,
+    pub blocked_children_tag: str,
 }
 
 pub enum SubCacheLookup {
@@ -196,6 +197,16 @@ pub fn SubCache.try_serve(
     mode: CachedBodyMode,
     now_ns: u64,
 ) -> SubCacheServe {
+    sc.try_serve_with_blocked_tag(key, mode, .None, now_ns)
+}
+
+pub fn SubCache.try_serve_with_blocked_tag(
+    sc: SubCache,
+    key: str,
+    mode: CachedBodyMode,
+    expected_blocked_tag: Option<str>,
+    now_ns: u64,
+) -> SubCacheServe {
     if !sc.enabled {
         return SubCacheServe.Miss
     }
@@ -203,6 +214,11 @@ pub fn SubCache.try_serve(
     let soft_ttl_ns = sc.soft_ttl_ns
     let locked = std.sync.Mutex.with(sc.shards.shard_for_str(key)) { mut shard =>
         shard.with_get_mut_at(key, now_ns) { mut entry =>
+            if expected_blocked_tag is .Some(expected) {
+                if entry.blocked_children_tag != expected {
+                    return TryServeLocked.Ready(SubCacheServe.Miss)
+                }
+            }
             if entry_is_fresh(entry.fetched_ns, now_ns, soft_ttl_ns) {
                 if !(mode is .Plain) {
                     return TryServeLocked.Ready(SubCacheServe.Hit(build_cached_response_ref(entry, mode, "HIT")))
@@ -258,17 +274,30 @@ pub fn SubCache.put(
     raw_body: [u8],
     now_ns: u64,
 ) {
+    sc.put_with_blocked_tag(key, move content_type, move headers, raw_body, "", now_ns)
+}
+
+pub fn SubCache.put_with_blocked_tag(
+    sc: SubCache,
+    key: str,
+    move content_type: str,
+    move headers: str,
+    raw_body: [u8],
+    move blocked_children_tag: str,
+    now_ns: u64,
+) {
     if !sc.enabled {
         return ()
     }
     let gzip_body = std.compress.gzip.compress_level(raw_body, SUB_CACHE_GZIP_LEVEL)
-    let weight = key.len() + content_type.len() + headers.len() + gzip_body.len() + SUB_CACHE_ENTRY_OVERHEAD
+    let weight = key.len() + content_type.len() + headers.len() + gzip_body.len() + blocked_children_tag.len() + SUB_CACHE_ENTRY_OVERHEAD
     let entry = CachedSubEntry {
         content_type: move content_type,
         headers: move headers,
         gzip_body: gzip_body,
         raw_len: raw_body.len,
         fetched_ns: now_ns,
+        blocked_children_tag: move blocked_children_tag,
     }
     let owned_key = key.clone()
     let _ = std.sync.Mutex.with(sc.shards.shard_for_str(key)) { mut shard =>

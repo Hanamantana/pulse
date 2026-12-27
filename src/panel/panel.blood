@@ -793,6 +793,80 @@ pub fn PanelCache.check_user_access(
     }
 }
 
+@derive(Copy)
+pub enum HwidBlockCheck {
+    Allowed,
+    Blocked,
+    Unknown,
+}
+
+pub fn PanelCache.check_user_id_hwid_block(
+    pc: PanelCache,
+    user_id: i64,
+    hwid: str,
+    now_ns: u64,
+) -> HwidBlockCheck needs { http.Client, std.sys.Random, std.sys.Stdio } {
+    if user_id <= 0i64 || hwid.trim().is_empty() {
+        return HwidBlockCheck.Allowed
+    }
+    let .Some(m_sh) = pc.get_user_metadata_shared(user_id, now_ns) else {
+        return HwidBlockCheck.Unknown
+    }
+    let blocked = std.sync.Shared.with(m_sh) { meta =>
+        is_hwid_blocked(meta.blocked_hwids.view_of(), hwid)
+    }
+    std.sync.Shared.release(move m_sh)
+    if blocked { HwidBlockCheck.Blocked } else { HwidBlockCheck.Allowed }
+}
+
+pub fn PanelCache.is_user_id_hwid_blocked(
+    pc: PanelCache,
+    user_id: i64,
+    hwid: str,
+    now_ns: u64,
+) -> bool needs { http.Client, std.sys.Random, std.sys.Stdio } {
+    pc.check_user_id_hwid_block(user_id, hwid, now_ns) is .Blocked
+}
+
+pub struct PrimaryHwidCheck {
+    pub blocked: bool,
+    pub linked_ids: Option<Vec<i64>>,
+    pub metadata_ok: bool,
+}
+
+pub fn PanelCache.check_primary_hwid_and_linked(
+    pc: PanelCache,
+    short_uuid: str,
+    hwid: str,
+    now_ns: u64,
+) -> PrimaryHwidCheck needs { http.Client, std.sys.Random, std.sys.Stdio } {
+    if hwid.trim().is_empty() {
+        return PrimaryHwidCheck { blocked: false, linked_ids: .None, metadata_ok: true }
+    }
+    let .Some(u_sh) = pc.get_user_shared(short_uuid, now_ns) else {
+        return PrimaryHwidCheck { blocked: false, linked_ids: .None, metadata_ok: false }
+    }
+    let user_id = std.sync.Shared.with(u_sh) { u => u.id }
+    std.sync.Shared.release(move u_sh)
+    if user_id <= 0i64 {
+        return PrimaryHwidCheck { blocked: false, linked_ids: .None, metadata_ok: false }
+    }
+    let .Some(m_sh) = pc.get_user_metadata_shared(user_id, now_ns) else {
+        return PrimaryHwidCheck { blocked: false, linked_ids: .None, metadata_ok: false }
+    }
+    let (blocked, linked) = std.sync.Shared.with(m_sh) { meta =>
+        let b = is_hwid_blocked(meta.blocked_hwids.view_of(), hwid)
+        let l: Option<Vec<i64>> = if meta.ids.len() > 0u64 {
+            .Some(meta.ids.clone())
+        } else {
+            .None
+        }
+        (b, l)
+    }
+    std.sync.Shared.release(move m_sh)
+    PrimaryHwidCheck { blocked: blocked, linked_ids: linked, metadata_ok: true }
+}
+
 pub fn PanelCache.is_user_hwid_blocked(
     pc: PanelCache,
     short_uuid: str,
@@ -807,14 +881,7 @@ pub fn PanelCache.is_user_hwid_blocked(
     }
     let user_id = std.sync.Shared.with(u_sh) { u => u.id }
     std.sync.Shared.release(move u_sh)
-    let .Some(m_sh) = pc.get_user_metadata_shared(user_id, now_ns) else {
-        return false
-    }
-    let blocked = std.sync.Shared.with(m_sh) { meta =>
-        is_hwid_blocked(meta.blocked_hwids.view_of(), hwid)
-    }
-    std.sync.Shared.release(move m_sh)
-    blocked
+    pc.is_user_id_hwid_blocked(user_id, hwid, now_ns)
 }
 
 pub fn PanelCache.get_user_details(pc: PanelCache, _cfg: config.Config, short_uuid: str, now_ns: u64) -> Option<UserDetails> needs { http.Client, std.sys.Random, std.sys.Stdio } {
