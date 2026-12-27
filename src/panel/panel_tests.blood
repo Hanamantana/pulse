@@ -223,3 +223,260 @@ test "check_user_access_and_hwid_check_share_user_and_metadata_caches" {
         PanelCache.close(move pc)
     }
 }
+
+priv fn find_client_header(req: http.ClientRequest, name: str) -> Option<str> {
+    for entry in req.headers.entries() {
+        if netutil.ascii_eq_ignore_case(entry.name, name) {
+            return .Some(std.text.from_utf8_slice(entry.value.view_of()) ?? "")
+        }
+    }
+    .None
+}
+
+test "panel_auth_get_status_and_sub_info_send_forwarded_headers" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get("/api/users/by-short-uuid/sub-hdr", 200u16, "{\"response\":{}}")
+        http.ClientStubCtrl.on_get("/api/sub/sub-hdr/info", 200u16, "{\"response\":{}}")
+        http.ClientStubCtrl.on_get("/api/users/by-short-uuid/sub-https", 200u16, "{\"response\":{}}")
+
+        let http_cfg = test_panel_config()
+        http_cfg.remnawave_url = "http://remnawave:3000"
+
+        let (st, _body) = panel_auth_get_status(http_cfg, "/api/users/by-short-uuid/sub-hdr", 65_536u64) catch {
+            _ => { assert false; return () }
+        }
+        assert st == 200u16
+
+        let _info = panel_fetch_sub_info(http_cfg, "sub-hdr") catch {
+            _ => { assert false; return () }
+        }
+
+        let https_cfg = test_panel_config()
+        https_cfg.remnawave_url = "https://panel.example.com"
+        let (st2, _body2) = panel_auth_get_status(https_cfg, "/api/users/by-short-uuid/sub-https", 65_536u64) catch {
+            _ => { assert false; return () }
+        }
+        assert st2 == 200u16
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 3u64
+
+        // Internal HTTP panel_auth_get_status
+        assert find_client_header(reqs[0u64], "x-forwarded-proto") == .Some("https")
+        assert find_client_header(reqs[0u64], "x-forwarded-for") == .Some("127.0.0.1")
+        assert find_client_header(reqs[0u64], "authorization") == .Some("Bearer test-token")
+
+        // Internal HTTP panel_fetch_sub_info
+        assert find_client_header(reqs[1u64], "x-forwarded-proto") == .Some("https")
+        assert find_client_header(reqs[1u64], "x-forwarded-for") == .Some("127.0.0.1")
+        assert find_client_header(reqs[1u64], "authorization") == .Some("Bearer test-token")
+
+        // External HTTPS keeps X-Forwarded-Proto without spoofing X-Forwarded-For
+        assert find_client_header(reqs[2u64], "x-forwarded-proto") == .Some("https")
+        assert find_client_header(reqs[2u64], "x-forwarded-for").is_none()
+        assert find_client_header(reqs[2u64], "authorization") == .Some("Bearer test-token")
+    }
+}
+
+test "panel_pool_auth_get_request_includes_forwarded_headers" {
+    provide { std.sys.Host } {
+        let pool = PanelPool.new("http://127.0.0.1:3000")
+        let req_opt = build_auth_get_request(pool, "test-token", "/api/sub/sub-1/info") catch {
+            _ => {
+                PanelPool.close(move pool)
+                assert false
+                return ()
+            }
+        }
+        let .Some(tx) = req_opt else {
+            PanelPool.close(move pool)
+            assert false
+            return ()
+        }
+        let raw = tx.to_str() ?? ""
+        assert raw.starts_with("GET /api/sub/sub-1/info HTTP/1.1\r\n")
+        assert raw.contains("\r\nX-Forwarded-Proto: https\r\n")
+        assert raw.contains("\r\nX-Forwarded-For: 127.0.0.1\r\n")
+        assert raw.contains("\r\nAuthorization: Bearer test-token\r\n")
+        PanelPool.close(move pool)
+    }
+}
+
+priv fn test_send_all(fd: std.os.Fd, buf: std.bytes.Bytes, deadline_ns: u64) needs { std.sys.Net, std.sys.Clock } {
+    let off: u64 = 0u64
+    while off < buf.len() && std.sys.Clock.now() < deadline_ns {
+        let res: Result<u64, std.sys.IoError> = try {
+            std.Result.Ok(std.sys.Net.send_from(fd, buf, off)?)
+        } catch {
+            e => std.Result.Err(e)
+        }
+        match res {
+            std.Result.Ok(n) => {
+                if n == 0u64 { return }
+                off += n
+            },
+            std.Result.Err(e) => {
+                if e.kind is std.sys.IoKind.WouldBlock {
+                    std.sys.Clock.sleep(std.time.millis(2i64))
+                } else {
+                    return
+                }
+            },
+        }
+    }
+}
+
+priv fn handle_strict_panel_conn(move fd: std.os.Fd) needs { std.sys.Net, std.sys.Clock } {
+    std.sys.Net.set_nonblocking(fd, true) ?? ()
+    let deadline = std.sys.Clock.now() + 2_000_000_000u64
+    let rx = std.bytes.Bytes.with_capacity(1024u64)
+    while rx.len() < 8192u64 && std.sys.Clock.now() < deadline {
+        let n_res: Result<u64, std.sys.IoError> = try {
+            std.Result.Ok(std.sys.Net.recv_upto(fd, mut rx, 1024u64)?)
+        } catch {
+            e => std.Result.Err(e)
+        }
+        match n_res {
+            std.Result.Ok(n) => {
+                if n == 0u64 { break }
+                let s = rx.to_str() ?? ""
+                if s.contains("\r\n\r\n") { break }
+            },
+            std.Result.Err(e) => {
+                if e.kind is std.sys.IoKind.WouldBlock {
+                    std.sys.Clock.sleep(std.time.millis(2i64))
+                } else {
+                    break
+                }
+            },
+        }
+    }
+
+    let raw = rx.to_str() ?? ""
+    let low = netutil.ascii_lower(raw)
+    let has_proto = low.contains("\r\nx-forwarded-proto: https\r\n")
+    let has_xff = low.contains("\r\nx-forwarded-for: 127.0.0.1\r\n")
+    let has_auth = low.contains("\r\nauthorization: bearer test-token\r\n")
+
+    let (status_line, body) = if !has_proto || !has_xff || !has_auth {
+        ("HTTP/1.1 403 Forbidden", "{\"error\":\"missing forwarded headers\"}")
+    } else if raw.starts_with("GET /api/users/by-short-uuid/sub-strict ") {
+        ("HTTP/1.1 200 OK", "{\"response\":{\"id\":55,\"shortUuid\":\"sub-strict\",\"status\":\"ACTIVE\",\"activeInternalSquads\":[]}}")
+    } else if raw.starts_with("GET /api/metadata/user/55 ") {
+        ("HTTP/1.1 200 OK", "{\"response\":{\"metadata\":{\"blocked_hwids\":[\"DEAD-BEEF\"]}}}")
+    } else if raw.starts_with("GET /api/sub/sub-strict/info ") {
+        ("HTTP/1.1 200 OK", "{\"response\":{\"ok\":true}}")
+    } else {
+        ("HTTP/1.1 404 Not Found", "{\"error\":\"not found\"}")
+    }
+
+    let resp = std.bytes.Bytes.with_capacity(512u64)
+    resp.push_str(status_line)
+    resp.push_str("\r\nContent-Type: application/json\r\nContent-Length: ")
+    resp.push_u64(body.len())
+    resp.push_str("\r\nConnection: close\r\n\r\n")
+    resp.push_str(body)
+
+    test_send_all(fd, resp, std.sys.Clock.now() + 2_000_000_000u64)
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn bind_test_listener() -> Option<(std.os.Fd, u16)> needs { std.sys.Net } {
+    let opts = std.sys.ListenOptions {
+        reuse_addr: true,
+        reuse_port: false,
+        backlog: 16i32,
+    }
+    let p: u16 = 41_300u16
+    while p < 41_500u16 {
+        let bind_addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127u8, 0u8, 0u8, 1u8]), p)
+        let res: Result<std.os.Fd, std.sys.IoError> = try {
+            std.Result.Ok(std.sys.Net.listen(bind_addr, opts)?)
+        } catch {
+            e => std.Result.Err(e)
+        }
+        match move res {
+            std.Result.Ok(fd) => return .Some((move fd, p)),
+            std.Result.Err(_) => {
+                p += 1u16
+            },
+        }
+    }
+    .None
+}
+
+test "is_user_hwid_blocked_and_pool_auth_get_with_strict_forwarded_proto_panel" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some((listener, bound_port)) = bind_test_listener() else {
+            assert false
+            return ()
+        }
+        std.sys.Net.set_nonblocking(listener, true) ?? ()
+
+        let stop_flag = std.sync.Shared.new(std.sync.WaitFlag.new())
+
+        provide { http.DnsLookup, http.Client.Reactor(panel_client_config()) } {
+            scope {
+                let srv: std.tasks.Task<(), std.tasks.NoError> = fork {
+                    let stop_srv = stop_flag.share()
+                    loop {
+                        let stopped = std.sync.Shared.with(stop_srv) { sf => sf.is_set() }
+                        if stopped { break }
+                        let acc_res: Result<std.os.Fd, std.sys.IoError> = try {
+                            std.Result.Ok(std.sys.Net.accept_nonblocking(listener)?)
+                        } catch {
+                            e => std.Result.Err(e)
+                        }
+                        match move acc_res {
+                            std.Result.Ok(conn_fd) => handle_strict_panel_conn(move conn_fd),
+                            std.Result.Err(e) => {
+                                if e.kind is std.sys.IoKind.WouldBlock {
+                                    let _ = std.sync.Shared.with(stop_srv) { sf =>
+                                        std.sync.WaitFlag.wait_timeout(sf, 10_000_000u64)
+                                    }
+                                } else {
+                                    break
+                                }
+                            },
+                        }
+                    }
+                    std.sync.Shared.release(move stop_srv)
+                }
+
+                let cfg = test_panel_config()
+                cfg.remnawave_url = "http://127.0.0.1:$bound_port"
+                let pc_res: Result<PanelCache, PanelError> = try {
+                    std.Result.Ok(PanelCache.new(cfg)?)
+                } catch {
+                    e => std.Result.Err(e)
+                }
+                match move pc_res {
+                    std.Result.Ok(pc) => {
+                        let now_ns = std.sys.Clock.now()
+
+                        assert pc.is_user_hwid_blocked("sub-strict", "dead-beef", now_ns)
+                        assert !pc.is_user_hwid_blocked("sub-strict", "allowed-hwid", now_ns)
+
+                        let pool_res = pc.pool.auth_get("test-token", "/api/sub/sub-strict/info", 65_536u64, now_ns) catch {
+                            _ => .None
+                        }
+                        match pool_res {
+                            .Some((st, body)) => {
+                                assert st == 200u16
+                                assert (std.text.from_utf8_slice(body.view_of()) ?? "") == "{\"response\":{\"ok\":true}}"
+                            },
+                            .None => assert false,
+                        }
+
+                        PanelCache.close(move pc)
+                    },
+                    std.Result.Err(_) => assert false,
+                }
+                std.sync.Shared.with(stop_flag) { sf => std.sync.WaitFlag.notify_all(sf) }
+                std.tasks.Task.join_ok<()>(move srv)
+            }
+        }
+        std.sys.Net.close_quiet(move listener)
+        std.sync.Shared.release_with(move stop_flag) { move sf => std.sync.WaitFlag.close(move sf) }
+    }
+}

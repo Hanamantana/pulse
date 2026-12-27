@@ -833,13 +833,11 @@ pub fn PanelPool.forward_subscription(
     .Some(resp)
 }
 
-pub fn PanelPool.auth_get(
+priv fn build_auth_get_request(
     pool: PanelPool,
     token: str,
     path: str,
-    max_bytes: u64,
-    now_ns: u64,
-) -> Option<(u16, Vec<u8>)> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { PanelError } {
+) -> Option<std.bytes.Bytes> fails { PanelError } {
     if !pool.enabled {
         return .None
     }
@@ -856,7 +854,7 @@ pub fn PanelPool.auth_get(
     tx.push_str(full_path)
     tx.push_str(" HTTP/1.1\r\nHost: ")
     tx.push_str(pool.host_header)
-    tx.push_str("\r\nConnection: keep-alive\r\n")
+    tx.push_str("\r\nConnection: keep-alive\r\nX-Forwarded-Proto: https\r\nX-Forwarded-For: 127.0.0.1\r\n")
     if !token.is_empty() {
         if !is_clean_header_bytes(token) {
             fail PanelError { message: "invalid REMNAWAVE_TOKEN header" }
@@ -866,6 +864,19 @@ pub fn PanelPool.auth_get(
         tx.push_str("\r\n")
     }
     tx.push_str("\r\n")
+    .Some(move tx)
+}
+
+pub fn PanelPool.auth_get(
+    pool: PanelPool,
+    token: str,
+    path: str,
+    max_bytes: u64,
+    now_ns: u64,
+) -> Option<(u16, Vec<u8>)> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { PanelError } {
+    let .Some(tx) = build_auth_get_request(pool, token, path)? else {
+        return .None
+    }
 
     let resp = panel_pool_roundtrip(pool, tx, false, false, false, max_bytes, now_ns)?
     .Some((resp.status, resp.body))

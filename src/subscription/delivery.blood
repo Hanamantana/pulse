@@ -172,7 +172,7 @@ pub fn deliver_subscription(
     move client: SubscriptionClient,
     accept_encoding: str,
     now_ns: u64,
-) -> http.Response needs { http.Client, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Fs } {
+) -> http.Response needs { http.Client, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Stdio } {
     let cache_mode = cached_body_mode(method, accept_encoding)
     let is_head = cache_mode is .Head
     let req_hwid = find_header_ci(client.hwid_headers.view_of(), "x-hwid")

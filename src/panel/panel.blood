@@ -220,6 +220,38 @@ priv fn set_header_quiet(mut h: http.ClientHeaders, name: str, val: str) {
     h.set(name, val) ?? ()
 }
 
+priv fn is_http_panel_url(url: str) -> bool {
+    netutil.ascii_lower(url).starts_with("http://")
+}
+
+priv fn log_panel_err(event: str, detail: str) needs { std.sys.Stdio } {
+    let line = "{\"level\":\"error\",\"event\":${std.json.encode(event)},\"detail\":${std.json.encode(detail)}}"
+    std.sys.Stdio.eprintln(line)
+}
+
+priv fn build_panel_auth_get(cfg: config.Config, path: str, max_bytes: u64) -> http.ClientRequest fails { PanelError } {
+    let url = "${cfg.remnawave_url}${path}"
+    let hdrs = http.ClientHeaders.new()
+    set_header_quiet(mut hdrs, "X-Forwarded-Proto", "https")
+    if is_http_panel_url(cfg.remnawave_url) {
+        set_header_quiet(mut hdrs, "X-Forwarded-For", "127.0.0.1")
+    }
+    let creq = http.ClientRequest {
+        method: http.Method.Get,
+        url: url,
+        headers: hdrs,
+        body: http.ClientBody.Empty,
+        timeout: panel_timeout(),
+        max_response_bytes: max_bytes,
+    }
+    if !cfg.remnawave_token.is_empty() {
+        creq = creq.with_bearer(cfg.remnawave_token) catch {
+            _ => fail PanelError { message: "invalid REMNAWAVE_TOKEN header" }
+        }
+    }
+    creq
+}
+
 pub fn panel_forward_subscription(cfg: config.Config, req: ForwardSubReq) -> ForwardSubResp needs { http.Client } fails { PanelError } {
     let url = "${cfg.remnawave_url}${req.path}"
     let hdrs_out = http.ClientHeaders.new()
@@ -298,15 +330,7 @@ pub fn panel_forward_subscription(cfg: config.Config, req: ForwardSubReq) -> For
 }
 
 pub fn panel_auth_get_status(cfg: config.Config, path: str, max_bytes: u64) -> (u16, Vec<u8>) needs { http.Client } fails { PanelError } {
-    let url = "${cfg.remnawave_url}${path}"
-    let creq = http.ClientRequest.get(url)
-        .with_timeout(panel_timeout())
-        .with_max_response_bytes(max_bytes)
-    if !cfg.remnawave_token.is_empty() {
-        creq = creq.with_bearer(cfg.remnawave_token) catch {
-            _ => fail PanelError { message: "invalid REMNAWAVE_TOKEN header" }
-        }
-    }
+    let creq = build_panel_auth_get(cfg, path, max_bytes)?
     let resp = http.Client.execute(creq) catch {
         e => {
             let desc = e.describe()
@@ -603,15 +627,7 @@ pub fn panel_fetch_host_template(cfg: config.Config, tag: str) -> HostTemplateIn
 
 pub fn panel_fetch_sub_info(cfg: config.Config, short_uuid: str) -> Vec<u8> needs { http.Client } fails { PanelError } {
     let escaped = netutil.url_path_escape(short_uuid)
-    let url = "${cfg.remnawave_url}/api/sub/$escaped/info"
-    let creq = http.ClientRequest.get(url)
-        .with_timeout(panel_timeout())
-        .with_max_response_bytes(2_097_152u64)
-    if !cfg.remnawave_token.is_empty() {
-        creq = creq.with_bearer(cfg.remnawave_token) catch {
-            _ => fail PanelError { message: "invalid REMNAWAVE_TOKEN" }
-        }
-    }
+    let creq = build_panel_auth_get(cfg, "/api/sub/$escaped/info", 2_097_152u64)?
     let resp = http.Client.execute(creq) catch {
         e => {
             let desc = e.describe()
@@ -663,13 +679,16 @@ priv fn PanelCache.get_user_shared(
     pc: PanelCache,
     short_uuid: str,
     now_ns: u64,
-) -> Option<std.sync.Shared<UserDetails>> needs { http.Client } {
+) -> Option<std.sync.Shared<UserDetails>> needs { http.Client, std.sys.Stdio } {
     let cfg_sh = pc.cfg.share()
     let su_c = short_uuid.clone()
     let res = pc.users.get(short_uuid.clone(), now_ns, { _k =>
         std.sync.Shared.with(cfg_sh) { c =>
             let u = panel_fetch_user_details(c, su_c.clone()) catch {
-                e => return std.Result.Err(e)
+                e => {
+                    log_panel_err("panel_user_fetch_error", e.message)
+                    return std.Result.Err(e)
+                }
             }
             std.Result.Ok(u)
         }
@@ -690,7 +709,7 @@ priv fn PanelCache.get_user_metadata_shared(
     pc: PanelCache,
     user_id: i64,
     now_ns: u64,
-) -> Option<std.sync.Shared<LinkedIds>> needs { http.Client, std.sys.Random } {
+) -> Option<std.sync.Shared<LinkedIds>> needs { http.Client, std.sys.Random, std.sys.Stdio } {
     if user_id <= 0i64 {
         return .None
     }
@@ -699,7 +718,10 @@ priv fn PanelCache.get_user_metadata_shared(
     let res = pc.linked_ids.get(key, now_ns, { _k =>
         std.sync.Shared.with(cfg_sh) { c =>
             let meta = panel_fetch_linked_ids(c, user_id) catch {
-                e => return std.Result.Err(e)
+                e => {
+                    log_panel_err("panel_user_metadata_error", "user_id=$user_id: ${e.message}")
+                    return std.Result.Err(e)
+                }
             }
             std.Result.Ok(meta)
         }
@@ -722,7 +744,7 @@ pub fn PanelCache.check_user_access(
     needed_squads: [str],
     need_trust: bool,
     now_ns: u64,
-) -> UserAccessInfo needs { http.Client, std.sys.Random } {
+) -> UserAccessInfo needs { http.Client, std.sys.Random, std.sys.Stdio } {
     let empty = UserAccessInfo { matched_squads: [], trust_code: "", trust_level: 0i64, linked_ids: .None }
     let .Some(u_sh) = pc.get_user_shared(short_uuid, now_ns) else {
         return empty
@@ -776,7 +798,7 @@ pub fn PanelCache.is_user_hwid_blocked(
     short_uuid: str,
     hwid: str,
     now_ns: u64,
-) -> bool needs { http.Client, std.sys.Random } {
+) -> bool needs { http.Client, std.sys.Random, std.sys.Stdio } {
     if hwid.trim().is_empty() {
         return false
     }
@@ -795,7 +817,7 @@ pub fn PanelCache.is_user_hwid_blocked(
     blocked
 }
 
-pub fn PanelCache.get_user_details(pc: PanelCache, _cfg: config.Config, short_uuid: str, now_ns: u64) -> Option<UserDetails> needs { http.Client, std.sys.Random } {
+pub fn PanelCache.get_user_details(pc: PanelCache, _cfg: config.Config, short_uuid: str, now_ns: u64) -> Option<UserDetails> needs { http.Client, std.sys.Random, std.sys.Stdio } {
     let .Some(u_sh) = pc.get_user_shared(short_uuid, now_ns) else {
         return .None
     }
@@ -815,7 +837,7 @@ pub fn PanelCache.get_user_details(pc: PanelCache, _cfg: config.Config, short_uu
     .Some(out)
 }
 
-pub fn PanelCache.get_linked_ids(pc: PanelCache, _cfg: config.Config, user_id: i64, now_ns: u64) -> Vec<i64> needs { http.Client, std.sys.Random } {
+pub fn PanelCache.get_linked_ids(pc: PanelCache, _cfg: config.Config, user_id: i64, now_ns: u64) -> Vec<i64> needs { http.Client, std.sys.Random, std.sys.Stdio } {
     let .Some(m_sh) = pc.get_user_metadata_shared(user_id, now_ns) else {
         return []
     }
