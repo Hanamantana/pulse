@@ -480,16 +480,14 @@ pub fn GeoStore.lookup_category(store: GeoStore, url: str, file: GeoDatFile, cat
 }
 
 priv fn ascii_starts_with_lower(s: str, lower_prefix: str) -> bool {
-    let pbs = std.bytes.of_str(lower_prefix)
-    let plen = pbs.len()
-    let sbs = std.bytes.of_str(s)
-    if sbs.len() < plen {
+    let plen = lower_prefix.len()
+    if s.len() < plen {
         return false
     }
     for i in 0u64..plen {
-        let b = sbs[i]
+        let b = s.byte(i)
         let lb = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
-        if lb != pbs[i] {
+        if lb != lower_prefix.byte(i) {
             return false
         }
     }
@@ -514,65 +512,78 @@ priv fn obj_field_has_geo_prefix(fields: [codec.JsonField], key: str, prefix: st
     false
 }
 
-priv fn rule_needs_geo(rule: codec.JsonVal, has_site: bool, has_ip: bool) -> bool {
-    if rule is .Obj(rule_fs) {
-        if has_site && obj_field_has_geo_prefix(rule_fs.view_of(), "domain", "geosite:") {
-            return true
-        }
-        if has_ip && obj_field_has_geo_prefix(rule_fs.view_of(), "ip", "geoip:") {
-            return true
-        }
-    }
-    false
+@derive(Copy)
+priv struct GeoNeeds {
+    pub site: bool,
+    pub ip: bool,
 }
 
-priv fn dns_server_needs_geo(srv: codec.JsonVal, has_site: bool, has_ip: bool) -> bool {
-    if srv is .Obj(sfs) {
-        if has_site && obj_field_has_geo_prefix(sfs.view_of(), "domains", "geosite:") {
-            return true
-        }
-        if has_ip && obj_field_has_geo_prefix(sfs.view_of(), "expectIPs", "geoip:") {
-            return true
-        }
-    }
-    false
+priv fn GeoNeeds.any(needs: GeoNeeds) -> bool {
+    needs.site || needs.ip
 }
 
-priv fn routing_needs_geo(fields: [codec.JsonField], has_site: bool, has_ip: bool) -> bool {
-    if codec.json_obj_get(fields, "routing") is .Some(.Obj(rfields)) {
-        if codec.json_obj_get(rfields.view_of(), "rules") is .Some(.Arr(rules_arr)) {
-            for rule in rules_arr {
-                if rule_needs_geo(rule, has_site, has_ip) {
-                    return true
-                }
+priv fn scan_geo_entries(
+    entries: [codec.JsonVal],
+    site_key: str,
+    ip_key: str,
+    available: GeoNeeds,
+    mut found: GeoNeeds,
+) {
+    for entry in entries {
+        let .Obj(fields) = entry else { continue }
+        if available.site && !found.site {
+            found.site = obj_field_has_geo_prefix(fields.view_of(), site_key, "geosite:")
+        }
+        if available.ip && !found.ip {
+            found.ip = obj_field_has_geo_prefix(fields.view_of(), ip_key, "geoip:")
+        }
+        if (!available.site || found.site) && (!available.ip || found.ip) { break }
+    }
+}
+
+priv fn profile_geo_needs(prof: codec.JsonVal, available: GeoNeeds) -> GeoNeeds {
+    let found = GeoNeeds { site: false, ip: false }
+    let .Obj(fields) = prof else { return found }
+    if codec.json_obj_get(fields.view_of(), "routing") is .Some(.Obj(routing)) {
+        if codec.json_obj_get(routing.view_of(), "rules") is .Some(.Arr(rules)) {
+            scan_geo_entries(rules.view_of(), "domain", "ip", available, mut found)
+        }
+    }
+    if (available.site && !found.site) || (available.ip && !found.ip) {
+        if codec.json_obj_get(fields.view_of(), "dns") is .Some(.Obj(dns)) {
+            if codec.json_obj_get(dns.view_of(), "servers") is .Some(.Arr(servers)) {
+                scan_geo_entries(servers.view_of(), "domains", "expectIPs", available, mut found)
             }
         }
     }
-    false
+    found
 }
 
-priv fn dns_needs_geo(fields: [codec.JsonField], has_site: bool, has_ip: bool) -> bool {
-    if codec.json_obj_get(fields, "dns") is .Some(.Obj(dfields)) {
-        if codec.json_obj_get(dfields.view_of(), "servers") is .Some(.Arr(sarr)) {
-            for srv in sarr {
-                if dns_server_needs_geo(srv, has_site, has_ip) {
-                    return true
-                }
-            }
+// Collect both file requirements in the same pass. Keep the selected
+// indices with the exact root they describe until the downloads finish.
+pub struct XrayGeoPlan {
+    pub need_site: bool,
+    pub need_ip: bool,
+    priv root: codec.JsonVal,
+    priv indices: Vec<u64>,
+}
+
+pub fn plan_xray_geo(move root: codec.JsonVal, urls: GeoUrls) -> XrayGeoPlan {
+    let available = GeoNeeds { site: !urls.geosite_url.is_empty(), ip: !urls.geoip_url.is_empty() }
+    let indices: Vec<u64> = []
+    let needed = GeoNeeds { site: false, ip: false }
+    if root is .Arr(profiles) {
+        for i in 0u64..profiles.len() {
+            let usage = profile_geo_needs(profiles[i], available)
+            if !usage.any() { continue }
+            indices.push(i)
+            needed.site = needed.site || usage.site
+            needed.ip = needed.ip || usage.ip
         }
+    } else {
+        needed = profile_geo_needs(root, available)
     }
-    false
-}
-
-priv fn profile_fields_need_geo(fields: [codec.JsonField], has_site: bool, has_ip: bool) -> bool {
-    routing_needs_geo(fields, has_site, has_ip) || dns_needs_geo(fields, has_site, has_ip)
-}
-
-priv fn profile_needs_geo(prof: codec.JsonVal, has_site: bool, has_ip: bool) -> bool {
-    if prof is .Obj(fs) {
-        return profile_fields_need_geo(fs.view_of(), has_site, has_ip)
-    }
-    false
+    XrayGeoPlan { need_site: needed.site, need_ip: needed.ip, root: move root, indices: move indices }
 }
 
 priv fn expand_geo_list(
@@ -595,8 +606,8 @@ priv fn expand_geo_list(
     for it in items {
         if it is .Str(s) {
             if ascii_starts_with_lower(s, prefix) {
-                let sbs = std.bytes.of_str(s)
-                let cat = std.text.from_utf8_slice(sbs.view_of()[pfx_len..sbs.len()]) ?? ""
+                // A matched ASCII prefix always ends on a UTF-8 boundary.
+                let cat = s[pfx_len..s.len()]
                 let expanded: Option<std.sync.Shared<Vec<str>>> = std.sync.Shared.with(sh) { f =>
                     store.lookup_category(url, f, cat, is_site)
                 }
@@ -641,7 +652,7 @@ priv fn expand_profile_geo(
     let has_ip = ip_file.is_some()
     let any_changed = false
 
-    if routing_needs_geo(fields.view_of(), has_site, has_ip) {
+    if codec.json_obj_get(fields.view_of(), "routing") is .Some(.Obj(_)) {
         let routing_taken = codec.json_obj_take(mut fields, "routing")
         match move routing_taken {
             .Some(rv) => match move rv {
@@ -652,9 +663,7 @@ priv fn expand_profile_geo(
                         .Some(rsv) => match move rsv {
                             .Arr(rules_arr) => {
                                 for i in 0u64..rules_arr.len() {
-                                    if !rule_needs_geo(rules_arr[i], has_site, has_ip) {
-                                        continue
-                                    }
+                                    if !(rules_arr[i] is .Obj(_)) { continue }
                                     let rule = std.mem.replace(mut rules_arr[i], codec.JsonVal.Null)
                                     match move rule {
                                         .Obj(rule_fs) => {
@@ -696,7 +705,7 @@ priv fn expand_profile_geo(
         }
     }
 
-    if dns_needs_geo(fields.view_of(), has_site, has_ip) {
+    if codec.json_obj_get(fields.view_of(), "dns") is .Some(.Obj(_)) {
         let dns_taken = codec.json_obj_take(mut fields, "dns")
         match move dns_taken {
             .Some(dv) => match move dv {
@@ -707,9 +716,7 @@ priv fn expand_profile_geo(
                         .Some(sv) => match move sv {
                             .Arr(sarr) => {
                                 for i in 0u64..sarr.len() {
-                                    if !dns_server_needs_geo(sarr[i], has_site, has_ip) {
-                                        continue
-                                    }
+                                    if !(sarr[i] is .Obj(_)) { continue }
                                     let srv = std.mem.replace(mut sarr[i], codec.JsonVal.Null)
                                     match move srv {
                                         .Obj(sfs) => {
@@ -755,25 +762,21 @@ priv fn expand_profile_geo(
 }
 
 pub fn expand_xray_doc_geo(
-    move root: codec.JsonVal,
+    move plan: XrayGeoPlan,
     site_url: str,
     site_file: Option<std.sync.Shared<GeoDatFile>>,
     ip_url: str,
     ip_file: Option<std.sync.Shared<GeoDatFile>>,
     store: GeoStore,
 ) -> (codec.JsonVal, bool) {
-    let has_site = site_file.is_some()
-    let has_ip = ip_file.is_some()
-    if !has_site && !has_ip {
+    let XrayGeoPlan { root, indices, .. } = move plan
+    if site_file.is_none() && ip_file.is_none() {
         return (root, false)
     }
     match move root {
         .Arr(items) => {
             let changed = false
-            for i in 0u64..items.len() {
-                if !profile_needs_geo(items[i], has_site, has_ip) {
-                    continue
-                }
+            for i in indices {
                 let item = std.mem.replace(mut items[i], codec.JsonVal.Null)
                 let (ep, ch) = expand_profile_geo(move item, site_url, site_file, ip_url, ip_file, store)
                 if ch { changed = true }
@@ -781,12 +784,7 @@ pub fn expand_xray_doc_geo(
             }
             (codec.JsonVal.Arr(items), changed)
         },
-        .Obj(fs) => {
-            if !profile_fields_need_geo(fs.view_of(), has_site, has_ip) {
-                return (codec.JsonVal.Obj(fs), false)
-            }
-            expand_profile_geo(codec.JsonVal.Obj(fs), site_url, site_file, ip_url, ip_file, store)
-        },
+        .Obj(fs) => expand_profile_geo(codec.JsonVal.Obj(fs), site_url, site_file, ip_url, ip_file, store),
         other => (other, false),
     }
 }

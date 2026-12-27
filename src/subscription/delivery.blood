@@ -506,18 +506,19 @@ pub fn deliver_subscription(
                 }
 
                 if want_geo && (kind is .Xray) {
-                    let site_file: Option<std.sync.Shared<georoute.GeoDatFile>> = if !gurls.geosite_url.is_empty() {
+                    let plan = georoute.plan_xray_geo(move root, gurls)
+                    let site_file: Option<std.sync.Shared<georoute.GeoDatFile>> = if plan.need_site {
                         gstore.fetch_dat(gurls.geosite_url, true, now_ns)
                     } else {
                         Option<std.sync.Shared<georoute.GeoDatFile>>.None
                     }
-                    let ip_file: Option<std.sync.Shared<georoute.GeoDatFile>> = if !gurls.geoip_url.is_empty() {
+                    let ip_file: Option<std.sync.Shared<georoute.GeoDatFile>> = if plan.need_ip {
                         gstore.fetch_dat(gurls.geoip_url, false, now_ns)
                     } else {
                         Option<std.sync.Shared<georoute.GeoDatFile>>.None
                     }
                     let (expanded, ch) = georoute.expand_xray_doc_geo(
-                        move root,
+                        move plan,
                         gurls.geosite_url,
                         site_file,
                         gurls.geoip_url,
