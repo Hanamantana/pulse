@@ -182,37 +182,22 @@ pub fn deliver_subscription(
     } else {
         ""
     }
-    if !cfg.remnawave_token.is_empty() && !req_hwid.is_empty() {
-        if pcache.is_user_hwid_blocked(short_uuid, req_hwid, now_ns) {
-            if scache.enabled {
-                scache.remove(cache_key, now_ns)
-            }
-            std.sync.Shared.release(move spec_sh)
-            return http.Response {
-                status: 403u16,
-                content_type: "text/plain; charset=utf-8",
-                headers: "Cache-Control: no-store\r\n",
-                body: http.Body.Text("device HWID is blocked"),
-            }
-        }
-    }
-    let stale_entry: Option<CachedSubEntry> = .None
-    if scache.enabled {
-        match scache.try_serve(cache_key, cache_mode, now_ns) {
-            .Hit(resp) => {
-                std.sync.Shared.release(move spec_sh)
-                return resp
-            },
-            .StaleNeedsRevalidate(entry) => { stale_entry = .Some(move entry) },
-            .Miss => (),
-        }
-    }
-
-    let is_happ = netutil.contains_ascii_ci(client.user_agent, "happ")
-    let sub_path = if force_xray_json {
-        "/api/sub/${short_uuid}/v2ray-json"
+    let primary_check = if !cfg.remnawave_token.is_empty() && !req_hwid.is_empty() {
+        pcache.check_primary_hwid_and_linked(short_uuid, req_hwid, now_ns)
     } else {
-        "/api/sub/${short_uuid}"
+        panel.PrimaryHwidCheck { blocked: false, linked_ids: .None, metadata_ok: true }
+    }
+    if primary_check.blocked {
+        if scache.enabled {
+            scache.remove(cache_key, now_ns)
+        }
+        std.sync.Shared.release(move spec_sh)
+        return http.Response {
+            status: 403u16,
+            content_type: "text/plain; charset=utf-8",
+            headers: "Cache-Control: no-store\r\n",
+            body: http.Body.Text("device HWID is blocked"),
+        }
     }
 
     // Zero-clone check on the disabled/excluded path.
@@ -230,6 +215,54 @@ pub fn deliver_subscription(
         }
     }
     let linked_active = linked_spec_opt.is_some()
+
+    let skipped_child_ids: Vec<i64> = []
+    let blocked_child_tag = ""
+    let child_block_uncertain = false
+    if linked_active && !cfg.remnawave_token.is_empty() && !req_hwid.is_empty() {
+        if !primary_check.metadata_ok {
+            child_block_uncertain = true
+        } else if primary_check.linked_ids is .Some(pre_linked_ids) {
+            for cid in pre_linked_ids {
+                match pcache.check_user_id_hwid_block(cid, req_hwid, now_ns) {
+                    .Blocked => {
+                        skipped_child_ids.push(cid)
+                        blocked_child_tag = "${blocked_child_tag},${cid}"
+                    },
+                    .Unknown => {
+                        skipped_child_ids.push(cid)
+                        child_block_uncertain = true
+                    },
+                    .Allowed => (),
+                }
+            }
+        }
+    }
+
+    let expected_blocked_tag: Option<str> = if child_block_uncertain {
+        .None
+    } else {
+        .Some(blocked_child_tag.clone())
+    }
+
+    let stale_entry: Option<CachedSubEntry> = .None
+    if scache.enabled {
+        match scache.try_serve_with_blocked_tag(cache_key, cache_mode, expected_blocked_tag, now_ns) {
+            .Hit(resp) => {
+                std.sync.Shared.release(move spec_sh)
+                return resp
+            },
+            .StaleNeedsRevalidate(entry) => { stale_entry = .Some(move entry) },
+            .Miss => (),
+        }
+    }
+
+    let is_happ = netutil.contains_ascii_ci(client.user_agent, "happ")
+    let sub_path = if force_xray_json {
+        "/api/sub/${short_uuid}/v2ray-json"
+    } else {
+        "/api/sub/${short_uuid}"
+    }
 
     let merge_ctx: Option<SubscriptionClient> = if linked_active {
         .Some(client.clone())
@@ -330,6 +363,26 @@ pub fn deliver_subscription(
                     if is_format_enabled_for_linked(primary_doc.kind, linked_spec) {
                         let child_inputs: Vec<LinkedSubInput> = []
                         for cid in linked_ids {
+                            let child_skipped = false
+                            for sid in skipped_child_ids {
+                                if sid == cid {
+                                    child_skipped = true
+                                    break
+                                }
+                            }
+                            if child_skipped {
+                                continue
+                            }
+                            if !cfg.remnawave_token.is_empty() && !req_hwid.is_empty() {
+                                match pcache.check_user_id_hwid_block(cid, req_hwid, now_ns) {
+                                    .Blocked => { continue },
+                                    .Unknown => {
+                                        child_block_uncertain = true
+                                        continue
+                                    },
+                                    .Allowed => (),
+                                }
+                            }
                             if pcache.get_user_by_id(cfg, cid, now_ns) is .Some(cref) {
                                 if netutil.ascii_eq_ignore_case(cref.status, "ACTIVE") && !cref.short_uuid.is_empty() && cref.short_uuid != short_uuid {
                                     let cpath = if force_xray_json {
@@ -553,8 +606,8 @@ pub fn deliver_subscription(
     }
     std.sync.Shared.release(move spec_sh)
 
-    if scache.enabled && upstream.status == 200u16 && !is_head {
-        scache.put(cache_key, upstream.content_type.clone(), upstream.extra_headers.clone(), final_body.view_of(), now_ns)
+    if scache.enabled && !child_block_uncertain && upstream.status == 200u16 && !is_head {
+        scache.put_with_blocked_tag(cache_key, upstream.content_type.clone(), upstream.extra_headers.clone(), final_body.view_of(), move blocked_child_tag, now_ns)
     }
 
     let resp_headers = if scache.enabled {

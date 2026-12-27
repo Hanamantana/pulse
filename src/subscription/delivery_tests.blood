@@ -31,3 +31,486 @@ hosts:
         assert !needs_xray_template(mount, .UseSource("pool"), payload)
     }
 }
+
+priv fn test_delivery_config() -> config.Config {
+    config.Config {
+        remnawave_url: "http://panel.test",
+        remnawave_token: "test-token",
+        listen_ip: 0x7f000001u32,
+        listen_port: 4000u16,
+        listen_raw: "127.0.0.1:4000",
+        trusted_proxies: [],
+        log_level: "error",
+        expose_json: true,
+        merge_linked_subs: true,
+        injectors_file: "",
+        subpage_config_uuid: "",
+        page_template_file: "",
+        page_title: "Subscription",
+        tv_base_url: "",
+        xray_bin: "",
+        metrics_listen_raw: "",
+        metrics_listen_ip: 0u32,
+        metrics_listen_port: 0u16,
+        sub_cache_max_bytes: 0u64,
+        sub_cache_ttl_secs: 60u64,
+        sub_cache_stale_tti_secs: 86_400u64,
+        sub_cache_breaker_secs: 10u64,
+    }
+}
+
+priv fn count_stub_requests(reqs: [http.ClientRequest], needle: str) -> u64 {
+    let n = 0u64
+    for r in reqs {
+        if r.url.contains(needle) {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn response_body_str(resp: http.Response) -> str {
+    match resp.body {
+        http.Body.Bytes(bs) => std.text.from_utf8_slice(bs.view_of()) ?? "",
+        http.Body.Text(s) => s.clone(),
+        _ => "",
+    }
+}
+
+test "deliver_subscription_skips_linked_child_when_hwid_blocked" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get(
+            "/api/users/by-short-uuid/sub-parent",
+            200u16,
+            "{\"response\":{\"id\":10,\"shortUuid\":\"sub-parent\",\"status\":\"ACTIVE\",\"activeInternalSquads\":[]}}",
+        )
+        http.ClientStubCtrl.on_get(
+            "/api/metadata/user/10",
+            200u16,
+            "{\"response\":{\"metadata\":{\"linked_subs\":[20,30],\"blocked_hwids\":[]}}}",
+        )
+        http.ClientStubCtrl.on_get(
+            "/api/metadata/user/20",
+            200u16,
+            "{\"response\":{\"metadata\":{\"blocked_hwids\":[{\"hwid\":\"E8B8-71B2\",\"blocked_by\":\"user\"}]}}}",
+        )
+        http.ClientStubCtrl.on_get(
+            "/api/metadata/user/30",
+            200u16,
+            "{\"response\":{\"metadata\":{\"blocked_hwids\":[]}}}",
+        )
+        http.ClientStubCtrl.on_get(
+            "/api/users/20",
+            200u16,
+            "{\"response\":{\"id\":20,\"shortUuid\":\"sub-child-blocked\",\"status\":\"ACTIVE\"}}",
+        )
+        http.ClientStubCtrl.on_get(
+            "/api/users/30",
+            200u16,
+            "{\"response\":{\"id\":30,\"shortUuid\":\"sub-child-allowed\",\"status\":\"ACTIVE\"}}",
+        )
+        http.ClientStubCtrl.on_get(
+            "/api/sub/sub-parent",
+            200u16,
+            "{\"outbounds\":[{\"tag\":\"parent-node\",\"type\":\"vless\"}]}",
+        )
+        http.ClientStubCtrl.on_get(
+            "/api/sub/sub-child-blocked",
+            200u16,
+            "{\"outbounds\":[{\"tag\":\"blocked-child-node\",\"type\":\"vless\"}]}",
+        )
+        http.ClientStubCtrl.on_get(
+            "/api/sub/sub-child-allowed",
+            200u16,
+            "{\"outbounds\":[{\"tag\":\"allowed-child-node\",\"type\":\"vless\"}]}",
+        )
+
+        let cfg = test_delivery_config()
+        let pcache = panel.PanelCache.new(cfg) catch { _ => { assert false; return () } }
+        let istore = injector.InjectorStore.new(cfg) catch { _ => { panel.PanelCache.close(move pcache); assert false; return () } }
+        let gstore = georoute.GeoStore.new() catch { _ => { injector.InjectorStore.close(move istore); panel.PanelCache.close(move pcache); assert false; return () } }
+        let scache = SubCache.new(cfg) catch { _ => { georoute.GeoStore.close(move gstore); injector.InjectorStore.close(move istore); panel.PanelCache.close(move pcache); assert false; return () } }
+
+        let t0 = 20_000_000_000u64
+
+        // Blocked HWID on child 20: child 20 must not be forwarded or merged, while child 30 still merges.
+        let blocked_resp = deliver_subscription(
+            cfg,
+            pcache,
+            istore,
+            gstore,
+            scache,
+            "sub-parent",
+            false,
+            http.Method.Get,
+            SubscriptionClient {
+                user_agent: "prizrak-box/v2.0.0",
+                accept: "*/*",
+                client_ip: "203.0.113.10",
+                hwid_headers: [("x-hwid", "e8b8-71b2")],
+            },
+            "",
+            t0,
+        )
+        assert blocked_resp.status == 200u16
+        let blocked_body = response_body_str(blocked_resp)
+        assert blocked_body.contains("parent-node")
+        assert blocked_body.contains("allowed-child-node")
+        assert !blocked_body.contains("blocked-child-node")
+
+        let reqs_after_blocked = http.ClientStubCtrl.requests()
+        assert count_stub_requests(reqs_after_blocked.view_of(), "/api/sub/sub-child-blocked") == 0u64
+        assert count_stub_requests(reqs_after_blocked.view_of(), "/api/users/20") == 0u64
+        assert count_stub_requests(reqs_after_blocked.view_of(), "/api/sub/sub-child-allowed") == 1u64
+
+        // Non-blocked HWID still receives both linked children.
+        let allowed_resp = deliver_subscription(
+            cfg,
+            pcache,
+            istore,
+            gstore,
+            scache,
+            "sub-parent",
+            false,
+            http.Method.Get,
+            SubscriptionClient {
+                user_agent: "prizrak-box/v2.0.0",
+                accept: "*/*",
+                client_ip: "203.0.113.10",
+                hwid_headers: [("x-hwid", "OTHER-HWID")],
+            },
+            "",
+            t0 + 1_000_000u64,
+        )
+        assert allowed_resp.status == 200u16
+        let allowed_body = response_body_str(allowed_resp)
+        assert allowed_body.contains("parent-node")
+        assert allowed_body.contains("blocked-child-node")
+        assert allowed_body.contains("allowed-child-node")
+
+        SubCache.close(move scache)
+        georoute.GeoStore.close(move gstore)
+        injector.InjectorStore.close(move istore)
+        panel.PanelCache.close(move pcache)
+    }
+}
+
+priv fn test_prizrak_client(hwid: str) -> SubscriptionClient {
+    SubscriptionClient {
+        user_agent: "prizrak-box/v2.0.0",
+        accept: "*/*",
+        client_ip: "203.0.113.10",
+        hwid_headers: [("x-hwid", hwid.clone())],
+    }
+}
+
+priv fn setup_parent_child_stub(child_meta_status: u16, child_meta_body: str, parent_sub_status: u16) needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.on_get(
+        "/api/users/by-short-uuid/sub-parent",
+        200u16,
+        "{\"response\":{\"id\":10,\"shortUuid\":\"sub-parent\",\"status\":\"ACTIVE\",\"activeInternalSquads\":[]}}",
+    )
+    http.ClientStubCtrl.on_get(
+        "/api/metadata/user/10",
+        200u16,
+        "{\"response\":{\"metadata\":{\"linked_subs\":[20],\"blocked_hwids\":[]}}}",
+    )
+    http.ClientStubCtrl.on_get("/api/metadata/user/20", child_meta_status, child_meta_body)
+    http.ClientStubCtrl.on_get(
+        "/api/users/20",
+        200u16,
+        "{\"response\":{\"id\":20,\"shortUuid\":\"sub-child\",\"status\":\"ACTIVE\"}}",
+    )
+    if parent_sub_status == 200u16 {
+        http.ClientStubCtrl.on_get(
+            "/api/sub/sub-parent",
+            200u16,
+            "{\"outbounds\":[{\"tag\":\"parent-node\",\"type\":\"vless\"}]}",
+        )
+    } else {
+        http.ClientStubCtrl.on_get("/api/sub/sub-parent", parent_sub_status, "err")
+    }
+    http.ClientStubCtrl.on_get(
+        "/api/sub/sub-child",
+        200u16,
+        "{\"outbounds\":[{\"tag\":\"child-node\",\"type\":\"vless\"}]}",
+    )
+}
+
+test "deliver_subscription_subcache_does_not_leak_blocked_child" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        setup_parent_child_stub(200u16, "{\"response\":{\"metadata\":{\"blocked_hwids\":[]}}}", 200u16)
+
+        let cfg = test_delivery_config()
+        cfg.sub_cache_max_bytes = 1_048_576u64
+        cfg.sub_cache_ttl_secs = 60u64
+
+        let pcache = panel.PanelCache.new(cfg) catch { _ => { assert false; return () } }
+        let istore = injector.InjectorStore.new(cfg) catch { _ => { panel.PanelCache.close(move pcache); assert false; return () } }
+        let gstore = georoute.GeoStore.new() catch { _ => { injector.InjectorStore.close(move istore); panel.PanelCache.close(move pcache); assert false; return () } }
+        let scache = SubCache.new(cfg) catch { _ => { georoute.GeoStore.close(move gstore); injector.InjectorStore.close(move istore); panel.PanelCache.close(move pcache); assert false; return () } }
+
+        let t0 = 20_000_000_000u64
+
+        // 1. Warm SubCache before blocking: response merges child-node.
+        let r1 = deliver_subscription(cfg, pcache, istore, gstore, scache, "sub-parent", false, http.Method.Get, test_prizrak_client("E8B8-71B2"), "", t0)
+        assert r1.status == 200u16
+        assert response_body_str(r1).contains("child-node")
+
+        // 2. Block HWID on child 20 and advance past 5s metadata TTL (still well within 60s SubCache TTL).
+        setup_parent_child_stub(
+            200u16,
+            "{\"response\":{\"metadata\":{\"blocked_hwids\":[{\"hwid\":\"E8B8-71B2\",\"blocked_by\":\"user\"}]}}}",
+            200u16,
+        )
+        let t_blocked = t0 + 10_000_000_000u64
+        let r2 = deliver_subscription(cfg, pcache, istore, gstore, scache, "sub-parent", false, http.Method.Get, test_prizrak_client("E8B8-71B2"), "", t_blocked)
+        assert r2.status == 200u16
+        let b2 = response_body_str(r2)
+        assert b2.contains("parent-node")
+        assert !b2.contains("child-node")
+
+        // 3. Even if upstream 500s later (STALE fallback), blocked child must not leak from unblocked cache entry.
+        setup_parent_child_stub(
+            200u16,
+            "{\"response\":{\"metadata\":{\"blocked_hwids\":[{\"hwid\":\"E8B8-71B2\",\"blocked_by\":\"user\"}]}}}",
+            500u16,
+        )
+        let t_stale = t_blocked + 70_000_000_000u64
+        let r3 = deliver_subscription(cfg, pcache, istore, gstore, scache, "sub-parent", false, http.Method.Get, test_prizrak_client("E8B8-71B2"), "", t_stale)
+        assert r3.status == 200u16
+        let b3 = response_body_str(r3)
+        assert b3.contains("parent-node")
+        assert !b3.contains("child-node")
+
+        // 4. Unblock child 20 and restore upstream -> merged child-node returns.
+        setup_parent_child_stub(200u16, "{\"response\":{\"metadata\":{\"blocked_hwids\":[]}}}", 200u16)
+        let t_unblocked = t_stale + 20_000_000_000u64
+        let r4 = deliver_subscription(cfg, pcache, istore, gstore, scache, "sub-parent", false, http.Method.Get, test_prizrak_client("E8B8-71B2"), "", t_unblocked)
+        assert r4.status == 200u16
+        assert response_body_str(r4).contains("child-node")
+
+        SubCache.close(move scache)
+        georoute.GeoStore.close(move gstore)
+        injector.InjectorStore.close(move istore)
+        panel.PanelCache.close(move pcache)
+    }
+}
+
+test "deliver_subscription_child_metadata_error_fails_closed_and_skips_cache" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        setup_parent_child_stub(500u16, "panel down", 200u16)
+
+        let cfg = test_delivery_config()
+        cfg.sub_cache_max_bytes = 1_048_576u64
+        cfg.sub_cache_ttl_secs = 60u64
+
+        let pcache = panel.PanelCache.new(cfg) catch { _ => { assert false; return () } }
+        let istore = injector.InjectorStore.new(cfg) catch { _ => { panel.PanelCache.close(move pcache); assert false; return () } }
+        let gstore = georoute.GeoStore.new() catch { _ => { injector.InjectorStore.close(move istore); panel.PanelCache.close(move pcache); assert false; return () } }
+        let scache = SubCache.new(cfg) catch { _ => { georoute.GeoStore.close(move gstore); injector.InjectorStore.close(move istore); panel.PanelCache.close(move pcache); assert false; return () } }
+
+        let t0 = 20_000_000_000u64
+
+        // Child metadata returns 500 -> fail closed: do not forward x-hwid to child, and do not cache degraded response.
+        let r1 = deliver_subscription(cfg, pcache, istore, gstore, scache, "sub-parent", false, http.Method.Get, test_prizrak_client("E8B8-71B2"), "", t0)
+        assert r1.status == 200u16
+        let b1 = response_body_str(r1)
+        assert b1.contains("parent-node")
+        assert !b1.contains("child-node")
+        let reqs1 = http.ClientStubCtrl.requests()
+        assert count_stub_requests(reqs1.view_of(), "/api/sub/sub-child") == 0u64
+
+        // Once child metadata recovers (allowed), next request immediately gets child-node (was not poisoned in SubCache).
+        setup_parent_child_stub(200u16, "{\"response\":{\"metadata\":{\"blocked_hwids\":[]}}}", 200u16)
+        let r2 = deliver_subscription(cfg, pcache, istore, gstore, scache, "sub-parent", false, http.Method.Get, test_prizrak_client("E8B8-71B2"), "", t0 + 1_000_000u64)
+        assert r2.status == 200u16
+        assert response_body_str(r2).contains("child-node")
+
+        SubCache.close(move scache)
+        georoute.GeoStore.close(move gstore)
+        injector.InjectorStore.close(move istore)
+        panel.PanelCache.close(move pcache)
+    }
+}
+
+test "deliver_subscription_force_xray_json_skips_blocked_child" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get(
+            "/api/users/by-short-uuid/sub-parent",
+            200u16,
+            "{\"response\":{\"id\":10,\"shortUuid\":\"sub-parent\",\"status\":\"ACTIVE\",\"activeInternalSquads\":[]}}",
+        )
+        http.ClientStubCtrl.on_get(
+            "/api/metadata/user/10",
+            200u16,
+            "{\"response\":{\"metadata\":{\"linked_subs\":[20],\"blocked_hwids\":[]}}}",
+        )
+        http.ClientStubCtrl.on_get(
+            "/api/metadata/user/20",
+            200u16,
+            "{\"response\":{\"metadata\":{\"blocked_hwids\":[{\"hwid\":\"E8B8-71B2\",\"blocked_by\":\"user\"}]}}}",
+        )
+        http.ClientStubCtrl.on_get(
+            "/api/users/20",
+            200u16,
+            "{\"response\":{\"id\":20,\"shortUuid\":\"sub-child\",\"status\":\"ACTIVE\"}}",
+        )
+        http.ClientStubCtrl.on_get(
+            "/api/sub/sub-parent/v2ray-json",
+            200u16,
+            "{\"outbounds\":[{\"tag\":\"parent-xray\",\"protocol\":\"vless\"}]}",
+        )
+        http.ClientStubCtrl.on_get(
+            "/api/sub/sub-child/v2ray-json",
+            200u16,
+            "{\"outbounds\":[{\"tag\":\"child-xray\",\"protocol\":\"vless\"}]}",
+        )
+
+        let cfg = test_delivery_config()
+        let pcache = panel.PanelCache.new(cfg) catch { _ => { assert false; return () } }
+        let istore = injector.InjectorStore.new(cfg) catch { _ => { panel.PanelCache.close(move pcache); assert false; return () } }
+        let gstore = georoute.GeoStore.new() catch { _ => { injector.InjectorStore.close(move istore); panel.PanelCache.close(move pcache); assert false; return () } }
+        let scache = SubCache.new(cfg) catch { _ => { georoute.GeoStore.close(move gstore); injector.InjectorStore.close(move istore); panel.PanelCache.close(move pcache); assert false; return () } }
+
+        let resp = deliver_subscription(
+            cfg,
+            pcache,
+            istore,
+            gstore,
+            scache,
+            "sub-parent",
+            true,
+            http.Method.Get,
+            SubscriptionClient {
+                user_agent: "Happ/1.11.0",
+                accept: "application/json",
+                client_ip: "203.0.113.10",
+                hwid_headers: [("x-hwid", "E8B8-71B2")],
+            },
+            "",
+            20_000_000_000u64,
+        )
+        assert resp.status == 200u16
+        let body = response_body_str(resp)
+        assert body.contains("parent-xray")
+        assert !body.contains("child-xray")
+        assert count_stub_requests(http.ClientStubCtrl.requests().view_of(), "/api/sub/sub-child/v2ray-json") == 0u64
+
+        SubCache.close(move scache)
+        georoute.GeoStore.close(move gstore)
+        injector.InjectorStore.close(move istore)
+        panel.PanelCache.close(move pcache)
+    }
+}
+
+test "deliver_subscription_primary_metadata_error_after_block_does_not_leak_and_fetches_once" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        setup_parent_child_stub(200u16, "{\"response\":{\"metadata\":{\"blocked_hwids\":[]}}}", 200u16)
+
+        let cfg = test_delivery_config()
+        cfg.sub_cache_max_bytes = 1_048_576u64
+        cfg.sub_cache_ttl_secs = 60u64
+
+        let pcache = panel.PanelCache.new(cfg) catch { _ => { assert false; return () } }
+        let istore = injector.InjectorStore.new(cfg) catch { _ => { panel.PanelCache.close(move pcache); assert false; return () } }
+        let gstore = georoute.GeoStore.new() catch { _ => { injector.InjectorStore.close(move istore); panel.PanelCache.close(move pcache); assert false; return () } }
+        let scache = SubCache.new(cfg) catch { _ => { georoute.GeoStore.close(move gstore); injector.InjectorStore.close(move istore); panel.PanelCache.close(move pcache); assert false; return () } }
+
+        let t0 = 20_000_000_000u64
+
+        // 1. Warm cache before blocking -> contains child-node.
+        let r1 = deliver_subscription(cfg, pcache, istore, gstore, scache, "sub-parent", false, http.Method.Get, test_prizrak_client("E8B8-71B2"), "", t0)
+        assert r1.status == 200u16
+        assert response_body_str(r1).contains("child-node")
+
+        // 2. Block child 20 -> overwrites the single cache entry without child-node.
+        setup_parent_child_stub(
+            200u16,
+            "{\"response\":{\"metadata\":{\"blocked_hwids\":[{\"hwid\":\"E8B8-71B2\",\"blocked_by\":\"user\"}]}}}",
+            200u16,
+        )
+        let t_blocked = t0 + 10_000_000_000u64
+        let r2 = deliver_subscription(cfg, pcache, istore, gstore, scache, "sub-parent", false, http.Method.Get, test_prizrak_client("E8B8-71B2"), "", t_blocked)
+        assert r2.status == 200u16
+        assert !response_body_str(r2).contains("child-node")
+
+        // 3. Primary metadata starts returning 500 -> HIT must keep blocked entry (no child-node), and only 1 primary metadata request is made.
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get(
+            "/api/users/by-short-uuid/sub-parent",
+            200u16,
+            "{\"response\":{\"id\":10,\"shortUuid\":\"sub-parent\",\"status\":\"ACTIVE\",\"activeInternalSquads\":[]}}",
+        )
+        http.ClientStubCtrl.on_get("/api/metadata/user/10", 500u16, "panel down")
+        http.ClientStubCtrl.on_get("/api/sub/sub-parent", 500u16, "panel down")
+
+        let reqs_before = count_stub_requests(http.ClientStubCtrl.requests().view_of(), "/api/metadata/user/10")
+        let t_err_hit = t_blocked + 10_000_000_000u64
+        let r3 = deliver_subscription(cfg, pcache, istore, gstore, scache, "sub-parent", false, http.Method.Get, test_prizrak_client("E8B8-71B2"), "", t_err_hit)
+        assert r3.status == 200u16
+        let b3 = response_body_str(r3)
+        assert b3.contains("parent-node")
+        assert !b3.contains("child-node")
+        let reqs_after = count_stub_requests(http.ClientStubCtrl.requests().view_of(), "/api/metadata/user/10")
+        assert reqs_after - reqs_before == 1u64
+
+        // 4. After TTL expires with whole panel returning 500 -> STALE still serves blocked entry without child-node.
+        let t_err_stale = t_blocked + 70_000_000_000u64
+        let r4 = deliver_subscription(cfg, pcache, istore, gstore, scache, "sub-parent", false, http.Method.Get, test_prizrak_client("E8B8-71B2"), "", t_err_stale)
+        assert r4.status == 200u16
+        let b4 = response_body_str(r4)
+        assert b4.contains("parent-node")
+        assert !b4.contains("child-node")
+
+        SubCache.close(move scache)
+        georoute.GeoStore.close(move gstore)
+        injector.InjectorStore.close(move istore)
+        panel.PanelCache.close(move pcache)
+    }
+}
+
+test "deliver_subscription_warm_cache_serves_hit_and_stale_on_child_metadata_error" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        setup_parent_child_stub(200u16, "{\"response\":{\"metadata\":{\"blocked_hwids\":[]}}}", 200u16)
+
+        let cfg = test_delivery_config()
+        cfg.sub_cache_max_bytes = 1_048_576u64
+        cfg.sub_cache_ttl_secs = 60u64
+
+        let pcache = panel.PanelCache.new(cfg) catch { _ => { assert false; return () } }
+        let istore = injector.InjectorStore.new(cfg) catch { _ => { panel.PanelCache.close(move pcache); assert false; return () } }
+        let gstore = georoute.GeoStore.new() catch { _ => { injector.InjectorStore.close(move istore); panel.PanelCache.close(move pcache); assert false; return () } }
+        let scache = SubCache.new(cfg) catch { _ => { georoute.GeoStore.close(move gstore); injector.InjectorStore.close(move istore); panel.PanelCache.close(move pcache); assert false; return () } }
+
+        let t0 = 20_000_000_000u64
+
+        // 1. Warm cache for allowed client.
+        let r1 = deliver_subscription(cfg, pcache, istore, gstore, scache, "sub-parent", false, http.Method.Get, test_prizrak_client("E8B8-71B2"), "", t0)
+        assert r1.status == 200u16
+        assert response_body_str(r1).contains("child-node")
+        let sub_reqs_before = count_stub_requests(http.ClientStubCtrl.requests().view_of(), "/api/sub/sub-parent")
+
+        // 2. Child metadata starts failing (500) -> within TTL serves HIT without hitting /api/sub.
+        setup_parent_child_stub(500u16, "panel down", 500u16)
+        let t_hit = t0 + 10_000_000_000u64
+        let r2 = deliver_subscription(cfg, pcache, istore, gstore, scache, "sub-parent", false, http.Method.Get, test_prizrak_client("E8B8-71B2"), "", t_hit)
+        assert r2.status == 200u16
+        assert r2.headers.contains("X-Pulse-Cache: HIT")
+        assert response_body_str(r2).contains("child-node")
+        assert count_stub_requests(http.ClientStubCtrl.requests().view_of(), "/api/sub/sub-parent") == sub_reqs_before
+
+        // 3. After TTL expires with both child metadata and /api/sub returning 500 -> serves STALE 200 instead of 500.
+        let t_stale = t0 + 70_000_000_000u64
+        let r3 = deliver_subscription(cfg, pcache, istore, gstore, scache, "sub-parent", false, http.Method.Get, test_prizrak_client("E8B8-71B2"), "", t_stale)
+        assert r3.status == 200u16
+        assert r3.headers.contains("X-Pulse-Cache: STALE")
+        assert response_body_str(r3).contains("child-node")
+
+        SubCache.close(move scache)
+        georoute.GeoStore.close(move gstore)
+        injector.InjectorStore.close(move istore)
+        panel.PanelCache.close(move pcache)
+    }
+}

@@ -50,6 +50,7 @@ test "cached_body_mode_and_invalid_gzip" {
         gzip_body: [0u8],
         raw_len: 4u64,
         fetched_ns: 1u64,
+        blocked_children_tag: "",
     }
     let response = build_cached_response(move corrupt, .Plain, "HIT")
     assert response.status == 500u16
