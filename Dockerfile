@@ -2,16 +2,29 @@
 
 FROM debian:trixie-slim AS builder
 
-ARG BLOOD_VERSION=0.0.24
+ARG BLOOD_VERSION=0.0.26
+ARG BLOOD_SHA256_X86_64=48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6
+ARG BLOOD_SHA256_ARM64=5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870
+ARG TARGETARCH
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates clang curl git libc6-dev lld \
  && rm -rf /var/lib/apt/lists/*
 
-# Official Blood installer verifies release SHA256SUMS.txt.
-RUN curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" -o /tmp/install.sh \
- && sh /tmp/install.sh --version "${BLOOD_VERSION}" --root /opt/blood \
- && rm /tmp/install.sh
+# Official Blood installer verifies the pinned archive SHA-256 before extracting it.
+RUN set -eu; \
+    arch="${TARGETARCH:-$(dpkg --print-architecture)}"; \
+    case "$arch" in \
+      amd64) blood_arch="linux-x86_64"; blood_sha="${BLOOD_SHA256_X86_64}" ;; \
+      arm64) blood_arch="linux-arm64"; blood_sha="${BLOOD_SHA256_ARM64}" ;; \
+      *) echo "unsupported arch: $arch" >&2; exit 1 ;; \
+    esac; \
+    archive="blood-${BLOOD_VERSION}-${blood_arch}.tar.gz"; \
+    curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" -o /tmp/install.sh; \
+    curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${archive}" -o "/tmp/${archive}"; \
+    printf '%s  %s\n' "$blood_sha" "$archive" > /tmp/SHA256SUMS.txt; \
+    sh /tmp/install.sh --version "${BLOOD_VERSION}" --root /opt/blood --archive "/tmp/${archive}" --checksums /tmp/SHA256SUMS.txt; \
+    rm -f /tmp/install.sh "/tmp/${archive}" /tmp/SHA256SUMS.txt
 
 ENV PATH=/opt/blood/bin:$PATH \
     BLOOD_HOME=/opt/blood
