@@ -1,10 +1,10 @@
 # Agent Development Guidelines
 
 ## Toolchain PATH
-Pulse uses Blood 0.0.24. On DevBox, select the installed compiler before running Blood commands:
+Pulse uses Blood 0.0.26. On DevBox, select the installed compiler before running Blood commands:
 
 ```bash
-export PATH="$HOME/.blood/toolchains/v0.0.24:$PATH"
+export PATH="$HOME/.blood/toolchains/v0.0.26:$PATH"
 export BLOOD_TOOLCHAIN=local
 ```
 
