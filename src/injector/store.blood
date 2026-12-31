@@ -433,7 +433,7 @@ pub fn InjectorStore.get_spec_shared(store: InjectorStore, now_ns: u64) -> std.s
     sh
 }
 
-priv fn fetch_http_body(url: str, proxy_url: str, max_bytes: u64, cached_roots: Option<tls.TrustStore>) -> Vec<u8> needs { http.Client, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { InjectorError } {
+priv fn fetch_http_body(url: str, proxy_url: str, max_bytes: u64, cached_roots: Option<tls.TrustStore>) -> Vec<u8> needs { http.Client, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { InjectorError } {
     if !proxy_url.is_empty() {
         let (st, b) = netutil.proxy_http_get_with_roots(proxy_url, url, 20_000u64, max_bytes, cached_roots) catch {
             e => fail InjectorError { message: "proxy fetch failed: ${e.message}" }
@@ -455,7 +455,7 @@ priv fn fetch_http_body(url: str, proxy_url: str, max_bytes: u64, cached_roots: 
     resp.body
 }
 
-priv fn fetch_source_once(src: SourceSpec, cached_roots: Option<tls.TrustStore>) -> CachedSource needs { http.Client, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { InjectorError } {
+priv fn fetch_source_once(src: SourceSpec, cached_roots: Option<tls.TrustStore>) -> CachedSource needs { http.Client, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { InjectorError } {
     match src.kind {
         .UriFeed => {
             let body = fetch_http_body(src.url, src.proxy_url, config.MAX_FEED_BODY, cached_roots)?
@@ -523,7 +523,7 @@ pub fn InjectorStore.fingerprint_raw_source(
     store: InjectorStore,
     src: SourceSpec,
     now_ns: u64,
-) -> Option<u64> needs { http.Client, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+) -> Option<u64> needs { http.Client, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
     if src.static_payload is .Some(sp) {
         return .Some(fingerprint_source_payload(sp))
     }
@@ -556,7 +556,7 @@ pub fn InjectorStore.get_raw_source(
     store: InjectorStore,
     src: SourceSpec,
     now_ns: u64,
-) -> Option<CachedSource> needs { http.Client, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+) -> Option<CachedSource> needs { http.Client, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
     if src.static_payload is .Some(sp) {
         return .Some(CachedSource { payload: sp.clone(), nodes: [] })
     }
@@ -604,7 +604,7 @@ pub fn InjectorStore.get_payload(
     store: InjectorStore,
     src: SourceSpec,
     now_ns: u64,
-) -> Option<SourcePayload> needs { http.Client, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+) -> Option<SourcePayload> needs { http.Client, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
     if src.checker_mode is .Builtin {
         match store.get_probed_payload_shared(src.name, src.cache_key) {
             .Some(sh) => {
@@ -678,7 +678,7 @@ pub fn InjectorStore.get_payload(
 pub fn InjectorStore.warm_all(
     store: InjectorStore,
     now_ns: u64,
-) -> (u64, u64) needs { http.Client, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs } {
+) -> (u64, u64) needs { http.Client, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, tls.Tls } {
     let sp = store.get_spec_shared(now_ns)
     let sources = std.sync.Shared.with(sp) { s => s.sources.clone() }
     std.sync.Shared.release(move sp)
