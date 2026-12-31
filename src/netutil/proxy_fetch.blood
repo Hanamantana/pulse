@@ -321,7 +321,7 @@ priv fn read_plain_reply(fd: std.os.Fd, max_bytes: u64, deadline_ns: u64) -> (u1
     (reply.status, reply.body)
 }
 
-priv fn drive_tls_handshake(move hs: tls.io.Handshake, deadline_ns: u64) -> tls.io.Stream needs { std.sys.Net, std.sys.Clock } fails { ProxyFetchError } {
+priv fn drive_tls_handshake(move hs: tls.io.Handshake, deadline_ns: u64) -> tls.io.Stream needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { ProxyFetchError } {
     loop {
         if std.sys.Clock.now() >= deadline_ns {
             hs.close()
@@ -348,7 +348,7 @@ priv fn run_tls_http_get(
     max_bytes: u64,
     deadline_ns: u64,
     cached_roots: Option<tls.TrustStore>,
-) -> (u16, Vec<u8>) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { ProxyFetchError } {
+) -> (u16, Vec<u8>) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { ProxyFetchError } {
     let sni = tls.ServerName.parse(parsed_url.host) catch {
         _ => {
             std.sys.Net.close_quiet(move fd)
@@ -382,7 +382,9 @@ priv fn run_tls_http_get(
         alpn: ["http/1.1"],
     }
     let now_ms = std.sys.Clock.now() / 1_000_000u64
-    let hs = tls.io.Handshake.client(move tcfg, move fd, seed, std.sys.Clock.wall(), now_ms, timeout_ms)
+    let hs = tls.io.Handshake.client(move tcfg, move fd, seed, std.sys.Clock.wall(), now_ms, timeout_ms) catch {
+        _ => fail ProxyFetchError { message: "TLS handshake init failed via proxy" }
+    }
     let stream = drive_tls_handshake(move hs, deadline_ns)?
 
     let (stream2, wf) = stream.write(std.bytes.of_str(head).view_of())
@@ -441,7 +443,7 @@ pub fn proxy_http_get(
     target_url: str,
     timeout_ms: u64,
     max_bytes: u64,
-) -> (u16, Vec<u8>) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { ProxyFetchError } {
+) -> (u16, Vec<u8>) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { ProxyFetchError } {
     proxy_http_get_with_roots(proxy_url, target_url, timeout_ms, max_bytes, .None)?
 }
 
@@ -451,7 +453,7 @@ pub fn proxy_http_get_with_roots(
     timeout_ms: u64,
     max_bytes: u64,
     cached_roots: Option<tls.TrustStore>,
-) -> (u16, Vec<u8>) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { ProxyFetchError } {
+) -> (u16, Vec<u8>) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { ProxyFetchError } {
     let proxy = parse_proxy_url(proxy_url)?
     let parsed_url = http.parse_url(target_url) catch {
         _ => fail ProxyFetchError { message: "invalid target URL for proxy fetch" }
@@ -636,7 +638,7 @@ priv fn probe_tls_status(
     timeout_ms: u64,
     deadline_ns: u64,
     cached_roots: Option<tls.TrustStore>,
-) -> u16 needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { ProxyFetchError } {
+) -> u16 needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { ProxyFetchError } {
     let sni = tls.ServerName.parse(parsed_url.host) catch {
         _ => {
             std.sys.Net.close_quiet(move fd)
@@ -670,7 +672,9 @@ priv fn probe_tls_status(
         alpn: ["http/1.1"],
     }
     let now_ms = std.sys.Clock.now() / 1_000_000u64
-    let hs = tls.io.Handshake.client(move tcfg, move fd, seed, std.sys.Clock.wall(), now_ms, timeout_ms)
+    let hs = tls.io.Handshake.client(move tcfg, move fd, seed, std.sys.Clock.wall(), now_ms, timeout_ms) catch {
+        _ => fail ProxyFetchError { message: "TLS probe handshake init failed" }
+    }
     let stream = drive_tls_handshake(move hs, deadline_ns)?
 
     let (stream2, wf) = stream.write(std.bytes.of_str(head).view_of())
@@ -747,7 +751,7 @@ pub fn proxy_http_probe(
     proxy_url: str,
     target_url: str,
     timeout_ms: u64,
-) -> (u16, u64) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { ProxyFetchError } {
+) -> (u16, u64) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { ProxyFetchError } {
     proxy_http_probe_with_roots(proxy_url, target_url, timeout_ms, .None)?
 }
 
@@ -756,7 +760,7 @@ pub fn proxy_http_probe_with_roots(
     target_url: str,
     timeout_ms: u64,
     cached_roots: Option<tls.TrustStore>,
-) -> (u16, u64) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { ProxyFetchError } {
+) -> (u16, u64) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { ProxyFetchError } {
     let t0 = std.sys.Clock.now()
     let proxy = parse_proxy_url(proxy_url)?
     let parsed_url = http.parse_url(target_url) catch {

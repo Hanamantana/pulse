@@ -40,7 +40,7 @@ pub fn main() -> u8 {
             }
         }
         let client_cfg = panel.panel_client_config()
-        provide { http.DnsLookup, http.Client.Reactor(client_cfg) } {
+        provide { tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Reactor(client_cfg) } {
             let pcache = panel.PanelCache.new(cfg) catch {
                 e => {
                     log_json_err("init_panel_cache_error", e.message)

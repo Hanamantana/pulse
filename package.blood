@@ -12,9 +12,10 @@ Package {
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
         Dep { name: "ratelimit", source: .Blood }
+        Dep { name: "tls.awslc", source: .Blood, caps: [.Fs, .Random], allow_ffi: true }
     ]
     grants: [
-        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
     ]
-    toolchain: "0.0.26"
+    toolchain: "0.0.28"
 }

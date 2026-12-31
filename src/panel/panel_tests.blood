@@ -415,7 +415,7 @@ test "is_user_hwid_blocked_and_pool_auth_get_with_strict_forwarded_proto_panel" 
 
         let stop_flag = std.sync.Shared.new(std.sync.WaitFlag.new())
 
-        provide { http.DnsLookup, http.Client.Reactor(panel_client_config()) } {
+        provide { tls.Disabled, http.DnsLookup, http.Client.Reactor(panel_client_config()) } {
             scope {
                 let srv: std.tasks.Task<(), std.tasks.NoError> = fork {
                     let stop_srv = stop_flag.share()
