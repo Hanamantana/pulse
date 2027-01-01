@@ -1,5 +1,42 @@
 namespace subscription;
 
+test "classified_roots_survive_format_roundtrip" {
+    let xray = "[{\"remarks\":\"node\",\"outbounds\":[]}]"
+    let .Some((.Xray, xr)) = into_structured_root(classify_body(xray)) else { assert false; return () }
+    assert codec.json_stringify_str(xr) == xray
+
+    let singbox = "{\"outbounds\":[{\"type\":\"direct\"}],\"route\":{\"auto_detect_interface\":true}}"
+    let .Some((.SingBox, sb)) = into_structured_root(classify_body(singbox)) else { assert false; return () }
+    assert codec.json_stringify_str(sb) == singbox
+
+    let mihomo = "proxies:\n  - name: edge\n    type: direct\nmode: rule\n"
+    let .Some((.Mihomo, mh)) = into_structured_root(classify_body(mihomo)) else { assert false; return () }
+    let encoded = codec.jsonval_to_yaml(mh)
+    let .Mihomo(fields) = classify_body(encoded.view_of()) else { assert false; return () }
+    assert codec.JsonVal.Obj(move fields) == mh
+}
+
+test "classified_opaque_has_no_structured_root" {
+    let inputs: Vec<str> = ["", " \r\n", "unrecognized", "[", "{\"outbounds\":{}}", "proxies: invalid"]
+    for body in inputs {
+        let doc = classify_body(body)
+        assert doc is .Opaque
+        assert into_structured_root(move doc).is_none()
+    }
+}
+
+test "mihomo_yaml_requires_one_document" {
+    let single = "proxies:\n  - name: edge\n    type: direct\n"
+    assert classify_body(single) is .Mihomo(_)
+    let payload = injector.parse_sub_body_to_payload(single, "", 0u64)
+    assert payload.mihomo_names.len() == 1u64
+    assert payload.mihomo_names[0u64] is .Str("edge")
+
+    let multiple = "${single}---\nproxies: []\n"
+    assert classify_body(multiple) is .Opaque
+    assert injector.parse_sub_body_to_payload(multiple, "", 0u64).mihomo_names.is_empty()
+}
+
 test "xray_template_only_for_append_with_xray_outbounds" {
     provide { std.sys.Host } {
         let yaml = """
@@ -78,7 +115,7 @@ priv fn response_body_str(resp: http.Response) -> str {
 }
 
 test "deliver_subscription_skips_linked_child_when_hwid_blocked" {
-    provide { std.sys.Host, tls.Disabled, http.Client.Stub(http.ClientStubConfig.empty()) } {
+    provide { std.sys.Host, std.Log.Null, tls.Disabled, http.Client.Stub(http.ClientStubConfig.empty()) } {
         http.ClientStubCtrl.on_get(
             "/api/users/by-short-uuid/sub-parent",
             200u16,
@@ -239,7 +276,7 @@ priv fn setup_parent_child_stub(child_meta_status: u16, child_meta_body: str, pa
 }
 
 test "deliver_subscription_subcache_does_not_leak_blocked_child" {
-    provide { std.sys.Host, tls.Disabled, http.Client.Stub(http.ClientStubConfig.empty()) } {
+    provide { std.sys.Host, std.Log.Null, tls.Disabled, http.Client.Stub(http.ClientStubConfig.empty()) } {
         setup_parent_child_stub(200u16, "{\"response\":{\"metadata\":{\"blocked_hwids\":[]}}}", 200u16)
 
         let cfg = test_delivery_config()
@@ -299,7 +336,7 @@ test "deliver_subscription_subcache_does_not_leak_blocked_child" {
 }
 
 test "deliver_subscription_child_metadata_error_fails_closed_and_skips_cache" {
-    provide { std.sys.Host, tls.Disabled, http.Client.Stub(http.ClientStubConfig.empty()) } {
+    provide { std.sys.Host, std.Log.Null, tls.Disabled, http.Client.Stub(http.ClientStubConfig.empty()) } {
         setup_parent_child_stub(500u16, "panel down", 200u16)
 
         let cfg = test_delivery_config()
@@ -336,7 +373,7 @@ test "deliver_subscription_child_metadata_error_fails_closed_and_skips_cache" {
 }
 
 test "deliver_subscription_force_xray_json_skips_blocked_child" {
-    provide { std.sys.Host, tls.Disabled, http.Client.Stub(http.ClientStubConfig.empty()) } {
+    provide { std.sys.Host, std.Log.Null, tls.Disabled, http.Client.Stub(http.ClientStubConfig.empty()) } {
         http.ClientStubCtrl.on_get(
             "/api/users/by-short-uuid/sub-parent",
             200u16,
@@ -406,7 +443,7 @@ test "deliver_subscription_force_xray_json_skips_blocked_child" {
 }
 
 test "deliver_subscription_primary_metadata_error_after_block_does_not_leak_and_fetches_once" {
-    provide { std.sys.Host, tls.Disabled, http.Client.Stub(http.ClientStubConfig.empty()) } {
+    provide { std.sys.Host, std.Log.Null, tls.Disabled, http.Client.Stub(http.ClientStubConfig.empty()) } {
         setup_parent_child_stub(200u16, "{\"response\":{\"metadata\":{\"blocked_hwids\":[]}}}", 200u16)
 
         let cfg = test_delivery_config()
@@ -472,7 +509,7 @@ test "deliver_subscription_primary_metadata_error_after_block_does_not_leak_and_
 }
 
 test "deliver_subscription_warm_cache_serves_hit_and_stale_on_child_metadata_error" {
-    provide { std.sys.Host, tls.Disabled, http.Client.Stub(http.ClientStubConfig.empty()) } {
+    provide { std.sys.Host, std.Log.Null, tls.Disabled, http.Client.Stub(http.ClientStubConfig.empty()) } {
         setup_parent_child_stub(200u16, "{\"response\":{\"metadata\":{\"blocked_hwids\":[]}}}", 200u16)
 
         let cfg = test_delivery_config()

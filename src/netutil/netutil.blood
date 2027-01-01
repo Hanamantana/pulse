@@ -10,47 +10,11 @@ pub fn secure_map_new<V>() -> std.SecureMap<str, V> needs { std.sys.Random } {
 }
 
 pub fn ascii_lower(s: str) -> str {
-    let raw = std.bytes.of_str(s)
-    let first_upper: Option<u64> = .None
-    for i in 0u64..raw.len() {
-        let c = raw[i]
-        if c >= 'A' && c <= 'Z' {
-            first_upper = .Some(i)
-            break
-        }
-    }
-    let .Some(idx) = first_upper else {
-        return s.clone()
-    }
-    let b = std.bytes.Bytes.with_capacity(raw.len())
-    if idx > 0u64 {
-        b.push_bytes(raw.view_of()[0u64..idx])
-    }
-    for i in idx..raw.len() {
-        let c = raw[i]
-        if c >= 'A' && c <= 'Z' {
-            b.push_byte(c + 32u8)
-        } else {
-            b.push_byte(c)
-        }
-    }
-    b.to_str() catch { std.Malformed { .. } => s.clone() }
+    std.text.ascii_lower_str(s)
 }
 
 pub fn ascii_eq_ignore_case(a: str, b: str) -> bool {
-    let ra = std.bytes.of_str(a)
-    let rb = std.bytes.of_str(b)
-    if ra.len() != rb.len() {
-        return false
-    }
-    for i in 0u64..ra.len() {
-        let ca = if ra[i] >= 'A' && ra[i] <= 'Z' { ra[i] + 32u8 } else { ra[i] }
-        let cb = if rb[i] >= 'A' && rb[i] <= 'Z' { rb[i] + 32u8 } else { rb[i] }
-        if ca != cb {
-            return false
-        }
-    }
-    true
+    std.text.eq_ignore_ascii_case(a, b)
 }
 
 pub fn contains_ascii_ci(haystack: str, needle: str) -> bool {
@@ -161,21 +125,7 @@ priv fn hex_nibble(c: u8) -> Option<u8> {
 }
 
 pub fn url_path_escape(s: str) -> str {
-    let raw = std.bytes.of_str(s)
-    let out = std.bytes.Bytes.with_capacity(raw.len())
-    let hex = b"0123456789ABCDEF"
-    for i in 0u64..raw.len() {
-        let c = raw[i]
-        let unreserved = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~'
-        if unreserved {
-            out.push_byte(c)
-        } else {
-            out.push_byte('%')
-            out.push_byte(hex[(c >> 4u8).to_u64()])
-            out.push_byte(hex[(c & 0x0fu8).to_u64()])
-        }
-    }
-    out.to_str() catch { std.Malformed { .. } => s.clone() }
+    std.enc.percent_encode(s, .Component)
 }
 
 @derive(Copy, std.Eq)

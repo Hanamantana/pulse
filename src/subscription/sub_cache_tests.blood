@@ -87,7 +87,7 @@ test "sub_cache_fixed_soft_ttl_and_sliding_hard_tti" {
     let sec = 1_000_000_000u64
     let t0 = 1_000u64 * sec
     let body = std.bytes.of_str("proxies:\n  - name: test-node\n    type: vless\n")
-    sc.put("k1", "text/yaml", "profile-title: test\r\n", body.view_of(), t0)
+    sc.put_with_blocked_tag("k1", "text/yaml", "profile-title: test\r\n", body.view_of(), "", t0)
 
     assert lookup_cached_entry(sc, "k1", t0 + 30u64 * sec) is .Fresh(_)
     assert lookup_cached_entry(sc, "k1", t0 + 59u64 * sec) is .Fresh(_)
@@ -107,7 +107,7 @@ test "sub_cache_gzip_roundtrip_and_zero_copy" {
     let raw_text = "[{\"remarks\":\"test-profile\",\"outbounds\":[{\"tag\":\"proxy\",\"protocol\":\"vless\"}]}]"
     let raw_bytes = std.bytes.of_str(raw_text)
     let t0 = 10_000_000_000u64
-    sc.put("happ1", "application/json", "subscription-userinfo: upload=1\r\n", raw_bytes.view_of(), t0)
+    sc.put_with_blocked_tag("happ1", "application/json", "subscription-userinfo: upload=1\r\n", raw_bytes.view_of(), "", t0)
 
     let .Fresh(e1) = lookup_cached_entry(sc, "happ1", t0 + 1u64) else {
         assert false
@@ -157,7 +157,7 @@ test "sub_cache_breaker_and_remove" {
     assert !sc.is_breaker_open(t0 + 15u64 * sec)
 
     let body = std.bytes.of_str("vless://test")
-    sc.put("revoked", "text/plain", "", body.view_of(), t0)
+    sc.put_with_blocked_tag("revoked", "text/plain", "", body.view_of(), "", t0)
     assert lookup_cached_entry(sc, "revoked", t0 + sec) is .Fresh(_)
     sc.remove("revoked", t0 + 2u64 * sec)
     assert lookup_cached_entry(sc, "revoked", t0 + 3u64 * sec) is .Miss
@@ -173,10 +173,10 @@ test "sub_cache_try_serve_and_serve_stale" {
     let t0 = 500u64 * sec
     let raw_text = "proxies:\n  - name: edge-1\n    type: vless\n"
     let raw_bytes = std.bytes.of_str(raw_text)
-    sc.put("k_serve", "text/yaml", "profile-title: test\r\n", raw_bytes.view_of(), t0)
+    sc.put_with_blocked_tag("k_serve", "text/yaml", "profile-title: test\r\n", raw_bytes.view_of(), "", t0)
 
     // Fresh HEAD hit (zero gzip_body copy)
-    if sc.try_serve("k_serve", .Head, t0 + 10u64 * sec) is .Hit(resp_head) {
+    if sc.try_serve_with_blocked_tag("k_serve", .Head, .None, t0 + 10u64 * sec) is .Hit(resp_head) {
         assert resp_head.status == 200u16
         assert resp_head.headers.contains("X-Pulse-Cache: HIT")
         if resp_head.body is http.Body.Bytes(b) {
@@ -189,7 +189,7 @@ test "sub_cache_try_serve_and_serve_stale" {
     }
 
     // Fresh plain hit (direct decompress without cloning gzip_body)
-    if sc.try_serve("k_serve", .Plain, t0 + 20u64 * sec) is .Hit(resp_plain) {
+    if sc.try_serve_with_blocked_tag("k_serve", .Plain, .None, t0 + 20u64 * sec) is .Hit(resp_plain) {
         assert resp_plain.status == 200u16
         assert resp_plain.headers.contains("X-Pulse-Cache: HIT")
         if resp_plain.body is http.Body.Bytes(b) {
@@ -203,7 +203,7 @@ test "sub_cache_try_serve_and_serve_stale" {
     }
 
     // Stale with breaker closed -> StaleNeedsRevalidate with owned fallback entry
-    if sc.try_serve("k_serve", .Gzip, t0 + 70u64 * sec) is .StaleNeedsRevalidate(stale_entry) {
+    if sc.try_serve_with_blocked_tag("k_serve", .Gzip, .None, t0 + 70u64 * sec) is .StaleNeedsRevalidate(stale_entry) {
         // Fallback survives cache eviction during upstream revalidation
         sc.remove("k_serve", t0 + 71u64 * sec)
         assert lookup_cached_entry(sc, "k_serve", t0 + 71u64 * sec) is .Miss
@@ -220,7 +220,7 @@ test "sub_cache_try_serve_and_serve_stale" {
     }
 
     // Re-insert for serve_stale and breaker-open checks
-    sc.put("k_serve", "text/yaml", "profile-title: test\r\n", raw_bytes.view_of(), t0)
+    sc.put_with_blocked_tag("k_serve", "text/yaml", "profile-title: test\r\n", raw_bytes.view_of(), "", t0)
 
     // Explicit serve_stale fallback (decompresses outside shard lock)
     if serve_stale(sc, "k_serve", .Plain, t0 + 71u64 * sec) is .Some(resp_stale) {
@@ -237,7 +237,7 @@ test "sub_cache_try_serve_and_serve_stale" {
 
     // Stale with breaker open -> immediate STALE Hit
     sc.trip_breaker(t0 + 72u64 * sec)
-    if sc.try_serve("k_serve", .Gzip, t0 + 75u64 * sec) is .Hit(resp_brk) {
+    if sc.try_serve_with_blocked_tag("k_serve", .Gzip, .None, t0 + 75u64 * sec) is .Hit(resp_brk) {
         assert resp_brk.headers.contains("Content-Encoding: gzip")
         assert resp_brk.headers.contains("X-Pulse-Cache: STALE")
     } else {

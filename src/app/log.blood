@@ -1,0 +1,33 @@
+namespace app;
+
+// Keep Pulse's flat stderr schema, including the address on metrics bind errors.
+@derive(std.Json)
+priv struct LogLine {
+    level: str,
+    event: str,
+    @std.Json(omit_empty)
+    addr: str = "",
+    detail: str,
+}
+
+priv layer PulseLog: std.Log needs { std.sys.Stdio, std.Log } {
+    fn enabled(level: std.log.Level, _target: str) -> bool {
+        level >= std.log.Level.Info
+    }
+
+    fn emit(level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let line = LogLine { level: level.as_str(), event: msg.clone(), detail: "" }
+        for field in fields {
+            if field is .Str(key, value) {
+                if key == "detail" {
+                    line.detail = value.to_owned()
+                } else if key == "addr" {
+                    line.addr = value.to_owned()
+                }
+            }
+        }
+        std.sys.Stdio.eprintln(std.json.encode(line))
+    }
+
+    ..
+}

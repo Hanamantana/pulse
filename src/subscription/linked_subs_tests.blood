@@ -91,7 +91,7 @@ test "linked_subs_merge_mihomo_direct_fallback_and_inline_providers" {
         // An inline-only document must reach the Mihomo merger.
         let inline_yaml = std.bytes.of_str("proxy-providers:\n  sub:\n    type: inline\n    payload:\n      - name: p1\n        type: vless\n")
         let cl = classify_body(inline_yaml.view_of())
-        assert cl.kind is .Mihomo
+        assert cl is .Mihomo(_)
 
         // Fallback path: no group references primary proxies -> inserts into first select group
         let p_fb = codec.json_parse(std.bytes.of_str("{\"proxies\":[{\"name\":\"n1\",\"type\":\"vless\"}],\"proxy-groups\":[{\"name\":\"OTHER\",\"type\":\"url-test\",\"proxies\":[\"DIRECT\"]},{\"name\":\"MAIN\",\"type\":\"select\",\"proxies\":[\"DIRECT\"]}]}").view_of())?
@@ -292,8 +292,8 @@ test "linked_subs_traffic_left_exclude_uri_and_yaml_validation" {
         assert parsed.linked_subs.append_traffic_left
         assert parsed.linked_subs.exclude.len() == 1u64
         assert !parsed.linked_subs.singbox_enabled
-        assert !is_format_enabled_for_linked(CoreKind.SingBox, parsed.linked_subs)
-        assert is_format_enabled_for_linked(CoreKind.Mihomo, parsed.linked_subs)
+        assert !is_format_enabled_for_linked(classify_body("{\"outbounds\":[]}"), parsed.linked_subs)
+        assert is_format_enabled_for_linked(classify_body("proxies: []"), parsed.linked_subs)
 
         let bad_pos = try {
             let _ = injector.parse_injector_spec_bytes(std.bytes.of_str("linked_subs:\n  enabled: true\n  position: bogus\n").view_of())?

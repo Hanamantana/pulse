@@ -8,7 +8,6 @@ Package {
         Dep { name: "yaml", source: .Blood }
         Dep { name: "proto", source: .Blood }
         Dep { name: "cache", source: .Blood }
-        Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
         Dep { name: "ratelimit", source: .Blood }
@@ -17,5 +16,5 @@ Package {
     grants: [
         Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
     ]
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
 }

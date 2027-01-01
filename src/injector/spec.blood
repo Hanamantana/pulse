@@ -939,7 +939,7 @@ pub fn parse_injector_spec_bytes(raw: [u8]) -> InjectorSpec needs { std.sys.Fs }
     if raw.len == 0u64 {
         return InjectorSpec.empty()
     }
-    let ydoc = yaml.parse_bytes(raw) catch {
+    let ydoc = yaml.Doc.parse(raw) catch {
         e => fail InjectorError { message: "failed to parse injectors YAML/JSON: $e" }
     }
     let .Some(root) = codec.yaml_to_jsonval(ydoc) else {

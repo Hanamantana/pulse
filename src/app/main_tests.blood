@@ -1,0 +1,44 @@
+namespace app;
+
+test "missing panel URL reports one structured configuration error" {
+    provide { std.sys.Env.Empty, std.Log.Sim } {
+        assert load_config().is_none()
+        let events = std.sim.Log.events()
+        assert events.len() == 1u64
+        assert events[0u64].level is .Error
+        assert events[0u64].msg == "config_error"
+        assert events[0u64].fields.len() == 1u64
+        assert events[0u64].fields[0u64] == std.log.OwnedField.str("detail", "REMNAWAVE_URL is required")
+    }
+}
+
+test "stderr keeps the Pulse JSON schema and escapes details" {
+    provide { std.sys.Stdio.Capture, std.Log.Null, PulseLog } {
+        std.Log.info("listen", [.Str("detail", "http://localhost:4000")])
+        std.Log.error("metrics_listen_error", [.Str("addr", "localhost:2112"), .Str("detail", "bad \"addr\"\n")])
+        let lines = std.sys.Stdio.Capture.stderr_text()?
+        assert lines == "{\"level\":\"info\",\"event\":\"listen\",\"detail\":\"http://localhost:4000\"}\n{\"level\":\"error\",\"event\":\"metrics_listen_error\",\"addr\":\"localhost:2112\",\"detail\":\"bad \\\"addr\\\"\\n\"}\n"
+    }
+}
+
+test "failed injector initialization releases partial state before retry" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("REMNAWAVE_URL", "http://127.0.0.1")
+        std.sys.Env.Test.set("INJECTORS_FILE", "missing.yaml")
+        let cfg = config.Config.from_env()?
+        match move (try init_state(move cfg)) {
+            .Err(e) => {
+                assert e.event == "init_injector_error"
+                assert e.detail.contains("missing.yaml")
+            },
+            .Ok(state) => {
+                release_pulse_state(std.sync.Shared.new(move state))
+                assert false
+            },
+        }
+        std.sys.Env.Test.set("INJECTORS_FILE", "")
+        let retry = config.Config.from_env()?
+        let state = init_state(move retry)?
+        release_pulse_state(std.sync.Shared.new(move state))
+    }
+}

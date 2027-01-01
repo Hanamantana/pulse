@@ -1,16 +1,27 @@
 namespace subscription;
 
-@derive(Copy, std.Eq, std.Show)
-pub enum CoreKind {
+pub enum ClassifiedDoc {
     Opaque,
+    Xray(Vec<codec.JsonVal>),
+    SingBox(Vec<codec.JsonField>),
+    Mihomo(Vec<codec.JsonField>),
+}
+
+@derive(Copy)
+priv enum CoreKind {
     Xray,
     SingBox,
     Mihomo,
 }
 
-pub struct ClassifiedDoc {
-    pub kind: CoreKind,
-    pub json: Option<codec.JsonVal>,
+// Only structured formats enter the common mount and georouting pipeline.
+priv fn into_structured_root(move doc: ClassifiedDoc) -> Option<(CoreKind, codec.JsonVal)> {
+    match move doc {
+        .Opaque => .None,
+        .Xray(items) => .Some((CoreKind.Xray, codec.JsonVal.Arr(move items))),
+        .SingBox(fields) => .Some((CoreKind.SingBox, codec.JsonVal.Obj(move fields))),
+        .Mihomo(fields) => .Some((CoreKind.Mihomo, codec.JsonVal.Obj(move fields))),
+    }
 }
 
 priv fn first_non_ws(bytes: [u8]) -> Option<u8> {
@@ -23,84 +34,45 @@ priv fn first_non_ws(bytes: [u8]) -> Option<u8> {
     .None
 }
 
-priv fn bytes_has_subslice(hay: [u8], needle: str) -> bool {
-    let nb = std.bytes.of_str(needle)
-    let nlen = nb.len()
-    if nlen == 0u64 || hay.len < nlen {
-        return false
-    }
-    let f = nb[0u64]
-    let lim = hay.len - nlen + 1u64
-    for i in 0u64..lim {
-        if hay[i] != f {
-            continue
-        }
-        let ok = for j in 1u64..nlen {
-            if hay[i + j] != nb[j] {
-                break false
-            }
-        } else { true }
-        if ok {
-            return true
-        }
-    }
-    false
-}
-
 pub fn classify_body(body: [u8]) -> ClassifiedDoc {
-    let .Some(first) = first_non_ws(body) else {
-        return ClassifiedDoc { kind: .Opaque, json: .None }
-    }
-    if first == '[' {
+    let .Some(first) = first_non_ws(body) else { return .Opaque }
+    if first == '[' || first == '{' {
         let parsed = codec.json_parse(body) catch {
-            codec.JsonParseError { .. } => return ClassifiedDoc { kind: .Opaque, json: .None }
+            codec.JsonParseError { .. } => return .Opaque
         }
-        if parsed is .Arr(_) {
-            return ClassifiedDoc { kind: .Xray, json: .Some(parsed) }
-        }
-        return ClassifiedDoc { kind: .Opaque, json: .None }
-    }
-    if first == '{' {
-        let parsed = codec.json_parse(body) catch {
-            codec.JsonParseError { .. } => return ClassifiedDoc { kind: .Opaque, json: .None }
-        }
-        if parsed is .Obj(fields) {
-            if codec.json_obj_get(fields.view_of(), "outbounds") is .Some(ov) {
-                if ov is .Arr(_) {
-                    return ClassifiedDoc { kind: .SingBox, json: .Some(codec.JsonVal.Obj(fields)) }
+        return match move parsed {
+            .Arr(items) => .Xray(move items),
+            .Obj(fields) => {
+                if codec.json_obj_get(fields.view_of(), "outbounds") is .Some(.Arr(_)) {
+                    return .SingBox(move fields)
                 }
-            }
-        }
-        return ClassifiedDoc { kind: .Opaque, json: .None }
-    }
-    if !bytes_has_subslice(body, "proxies:") && !bytes_has_subslice(body, "proxy-groups:") && !bytes_has_subslice(body, "proxy-providers:") {
-        return ClassifiedDoc { kind: .Opaque, json: .None }
-    }
-    let ydoc = yaml.parse_bytes(body) catch {
-        yaml.Error { .. } => return ClassifiedDoc { kind: .Opaque, json: .None }
-    }
-    let .Some(jval) = codec.yaml_to_jsonval(ydoc) else {
-        return ClassifiedDoc { kind: .Opaque, json: .None }
-    }
-    if jval is .Obj(fields) {
-        let is_mihomo = match codec.json_obj_get(fields.view_of(), "proxies") {
-            .Some(.Arr(_)) => true,
-            .Some(.Null) => true,
-            _ => match codec.json_obj_get(fields.view_of(), "proxy-groups") {
-                .Some(.Arr(_)) => true,
-                _ => match codec.json_obj_get(fields.view_of(), "proxy-providers") {
-                    .Some(.Obj(_)) => true,
-                    _ => false,
-                },
+                .Opaque
             },
-        }
-        if is_mihomo {
-            return ClassifiedDoc { kind: .Mihomo, json: .Some(codec.JsonVal.Obj(fields)) }
+            _ => .Opaque,
         }
     }
-    ClassifiedDoc { kind: .Opaque, json: .None }
+    if std.bytes.find(body, 0u64, body.len, "proxies:") == body.len
+        && std.bytes.find(body, 0u64, body.len, "proxy-groups:") == body.len
+        && std.bytes.find(body, 0u64, body.len, "proxy-providers:") == body.len {
+        return .Opaque
+    }
+    let ydoc = yaml.Doc.parse(body) catch {
+        yaml.Error { .. } => return .Opaque
+    }
+    let .Some(.Obj(fields)) = codec.yaml_to_jsonval(ydoc) else { return .Opaque }
+    let is_mihomo = match codec.json_obj_get(fields.view_of(), "proxies") {
+        .Some(.Arr(_)) => true,
+        .Some(.Null) => true,
+        _ => match codec.json_obj_get(fields.view_of(), "proxy-groups") {
+            .Some(.Arr(_)) => true,
+            _ => match codec.json_obj_get(fields.view_of(), "proxy-providers") {
+                .Some(.Obj(_)) => true,
+                _ => false,
+            },
+        },
+    }
+    if is_mihomo { .Mihomo(move fields) } else { .Opaque }
 }
-
 
 priv fn filter_upstream_headers(headers: [(str, str)], strip_happ: bool) -> (str, str) {
     let content_type: str = ""
@@ -172,7 +144,7 @@ pub fn deliver_subscription(
     move client: SubscriptionClient,
     accept_encoding: str,
     now_ns: u64,
-) -> http.Response needs { http.Client, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Stdio, tls.Tls } {
+) -> http.Response needs { http.Client, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.Log, tls.Tls } {
     let cache_mode = cached_body_mode(method, accept_encoding)
     let is_head = cache_mode is .Head
     let req_hwid = find_header_ci(client.hwid_headers.view_of(), "x-hwid")
@@ -360,17 +332,10 @@ pub fn deliver_subscription(
                 if access.linked_ids is .Some(linked_ids) {
                     // Classify primary once before fetching child subs; skip all fetches if format is disabled.
                     let primary_doc = classify_body(final_body.view_of())
-                    if is_format_enabled_for_linked(primary_doc.kind, linked_spec) {
+                    if is_format_enabled_for_linked(primary_doc, linked_spec) {
                         let child_inputs: Vec<LinkedSubInput> = []
                         for cid in linked_ids {
-                            let child_skipped = false
-                            for sid in skipped_child_ids {
-                                if sid == cid {
-                                    child_skipped = true
-                                    break
-                                }
-                            }
-                            if child_skipped {
+                            if skipped_child_ids.contains(cid) {
                                 continue
                             }
                             if !cfg.remnawave_token.is_empty() && !req_hwid.is_empty() {
@@ -470,36 +435,8 @@ pub fn deliver_subscription(
 
         if may_inject || want_geo {
             let doc = classify_body(final_body.view_of())
-            let kind = doc.kind
-            if kind is .Opaque {
-                if may_inject && has_uri_mounts {
-                    let resolved: Vec<injector.ResolvedMount> = std.sync.Shared.with(spec_sh) { sp =>
-                        let out: Vec<injector.ResolvedMount> = []
-                        for h in sp.hosts {
-                            if !h.uri.enabled { continue }
-                            if !injector.user_has_squad(access.matched_squads.view_of(), h.squad_uuid) { continue }
-                            let act = h.resolve_action(access.trust_code, access.trust_level)
-                            if act is .Keep { continue }
-                            let payload_opt: Option<injector.SourcePayload> = match act {
-                                .UseSource(sname) => match sp.find_source(sname) {
-                                    .Some(src) => istore.get_payload(src, now_ns),
-                                    .None => .None,
-                                },
-                                _ => .None,
-                            }
-                            out.push(injector.ResolvedMount { mount: h.clone(), action: act, payload: payload_opt })
-                        }
-                        out
-                    }
-                    if resolved.len() > 0u64 {
-                        let (updated_uri, ch) = injector.apply_uri_mounts(final_body.view_of(), resolved.view_of())
-                        if ch {
-                            final_body = updated_uri
-                        }
-                    }
-                }
-            } else if doc.json is .Some(cur_root) {
-                let root = cur_root
+            let structured = into_structured_root(move doc)
+            if move structured is .Some((kind, root)) {
                 let mutated = false
 
                 if may_inject {
@@ -549,7 +486,6 @@ pub fn deliver_subscription(
                                     r = u_root
                                     if ch { m = true }
                                 },
-                                .Opaque => (),
                             }
                         }
                         (r, m)
@@ -599,6 +535,31 @@ pub fn deliver_subscription(
                         _ => {
                             final_body = codec.json_stringify_cap(root, cap_hint)
                         },
+                    }
+                }
+            } else if may_inject && has_uri_mounts {
+                let resolved: Vec<injector.ResolvedMount> = std.sync.Shared.with(spec_sh) { sp =>
+                    let out: Vec<injector.ResolvedMount> = []
+                    for h in sp.hosts {
+                        if !h.uri.enabled { continue }
+                        if !injector.user_has_squad(access.matched_squads.view_of(), h.squad_uuid) { continue }
+                        let act = h.resolve_action(access.trust_code, access.trust_level)
+                        if act is .Keep { continue }
+                        let payload_opt: Option<injector.SourcePayload> = match act {
+                            .UseSource(sname) => match sp.find_source(sname) {
+                                .Some(src) => istore.get_payload(src, now_ns),
+                                .None => .None,
+                            },
+                            _ => .None,
+                        }
+                        out.push(injector.ResolvedMount { mount: h.clone(), action: act, payload: payload_opt })
+                    }
+                    out
+                }
+                if resolved.len() > 0u64 {
+                    let (updated_uri, ch) = injector.apply_uri_mounts(final_body.view_of(), resolved.view_of())
+                    if ch {
+                        final_body = updated_uri
                     }
                 }
             }
