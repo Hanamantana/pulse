@@ -1,15 +1,5 @@
 namespace app;
 
-priv fn log_json_info(event: str, detail: str) needs { std.sys.Stdio } {
-    let line = "{\"level\":\"info\",\"event\":${std.json.encode(event)},\"detail\":${std.json.encode(detail)}}"
-    std.sys.Stdio.eprintln(line)
-}
-
-priv fn log_json_err(event: str, detail: str) needs { std.sys.Stdio } {
-    let line = "{\"level\":\"error\",\"event\":${std.json.encode(event)},\"detail\":${std.json.encode(detail)}}"
-    std.sys.Stdio.eprintln(line)
-}
-
 priv fn release_pulse_state(move state: std.sync.Shared<PulseState>) needs { std.sys.Net, std.sys.Poll } {
     std.sync.Shared.release_with(move state) { move st =>
         panel.PanelCache.close(move st.pcache)
@@ -31,83 +21,84 @@ priv layer SignalTicker(watcher: std.sys.SignalWatcher): http.Ticker needs { std
     }
 }
 
-pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
-        let cfg = config.Config.from_env() catch {
-            e => {
-                log_json_err("config_error", e.message)
-                return 2u8
-            }
+priv fn load_config() -> Option<config.Config> needs { std.sys.Env, std.Log } {
+    let cfg = config.Config.from_env() catch {
+        e => {
+            std.Log.error("config_error", [.Str("detail", e.message)])
+            return .None
         }
+    }
+    .Some(move cfg)
+}
+
+priv struct StartupError {
+    event: str,
+    detail: str,
+}
+
+priv fn init_state(move cfg: config.Config) -> PulseState needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { StartupError } {
+    let pcache = panel.PanelCache.new(cfg) catch {
+        e => fail StartupError { event: "init_panel_cache_error", detail: e.message }
+    }
+    errdefer panel.PanelCache.close(move pcache)
+    let istore = injector.InjectorStore.new(cfg) catch {
+        e => fail StartupError { event: "init_injector_error", detail: e.message }
+    }
+    errdefer injector.InjectorStore.close(move istore)
+    let gstore = georoute.GeoStore.new() catch {
+        e => fail StartupError { event: "init_geostore_error", detail: e.message }
+    }
+    errdefer georoute.GeoStore.close(move gstore)
+    let scache = subscription.SubCache.new(cfg) catch {
+        e => fail StartupError { event: "init_sub_cache_error", detail: e.message }
+    }
+    errdefer subscription.SubCache.close(move scache)
+    let tv_limiter = TvLimiter.new() catch {
+        e => fail StartupError { event: "init_tv_limiter_error", detail: e.message }
+    }
+    PulseState {
+        cfg: move cfg,
+        pcache: move pcache,
+        istore: move istore,
+        gstore: move gstore,
+        scache: move scache,
+        tv_limiter: move tv_limiter,
+        tpl_cache: page.PageTemplateCache.new(),
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, PulseLog } {
+        let .Some(cfg) = load_config() else { return 2u8 }
         let client_cfg = panel.panel_client_config()
         provide { tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Reactor(client_cfg) } {
-            let pcache = panel.PanelCache.new(cfg) catch {
+            let initial = init_state(move cfg) catch {
                 e => {
-                    log_json_err("init_panel_cache_error", e.message)
+                    std.Log.error(e.event, [.Str("detail", e.detail)])
                     return 1u8
                 }
             }
-            let istore = injector.InjectorStore.new(cfg) catch {
-                e => {
-                    log_json_err("init_injector_error", e.message)
-                    panel.PanelCache.close(move pcache)
-                    return 1u8
-                }
-            }
-            let gstore = georoute.GeoStore.new() catch {
-                e => {
-                    log_json_err("init_geostore_error", e.message)
-                    injector.InjectorStore.close(move istore)
-                    panel.PanelCache.close(move pcache)
-                    return 1u8
-                }
-            }
-            let scache = subscription.SubCache.new(cfg) catch {
-                e => {
-                    log_json_err("init_sub_cache_error", e.message)
-                    georoute.GeoStore.close(move gstore)
-                    injector.InjectorStore.close(move istore)
-                    panel.PanelCache.close(move pcache)
-                    return 1u8
-                }
-            }
-            let tv_limiter = TvLimiter.new() catch {
-                e => {
-                    log_json_err("init_tv_limiter_error", e.message)
-                    subscription.SubCache.close(move scache)
-                    georoute.GeoStore.close(move gstore)
-                    injector.InjectorStore.close(move istore)
-                    panel.PanelCache.close(move pcache)
-                    return 1u8
-                }
-            }
+            let info_enabled = initial.cfg.info_enabled()
+            let listen_ip = initial.cfg.listen_ip
+            let listen_port = initial.cfg.listen_port
+            let listen_raw = initial.cfg.listen_raw.clone()
+            let xray_bin = initial.cfg.xray_bin.clone()
+            let metrics_ip = initial.cfg.metrics_listen_ip
+            let metrics_port = initial.cfg.metrics_listen_port
+            let metrics_raw = initial.cfg.metrics_listen_raw.clone()
 
-            let info_enabled = cfg.info_enabled()
-            let listen_ip = cfg.listen_ip
-            let listen_port = cfg.listen_port
-            let listen_raw = cfg.listen_raw.clone()
-            let xray_bin = cfg.xray_bin.clone()
-            let metrics_ip = cfg.metrics_listen_ip
-            let metrics_port = cfg.metrics_listen_port
-            let metrics_raw = cfg.metrics_listen_raw.clone()
-
-            let (warm_srcs, warm_nodes) = istore.warm_all(std.sys.Clock.now())
+            let (warm_srcs, warm_nodes) = initial.istore.warm_all(std.sys.Clock.now())
             if info_enabled && warm_srcs > 0u64 {
-                log_json_info("injectors_warm", "loaded ${warm_srcs} source(s), ${warm_nodes} node(s)")
+                let detail = "loaded ${warm_srcs} source(s), ${warm_nodes} node(s)"
+                std.Log.info("injectors_warm", [.Str("detail", detail)])
             }
 
-            let istore_for_prober = istore.share()
-            let probe_results_for_metrics = istore.probe_results.share()
-
-            let state = std.sync.Shared.new(PulseState {
-                cfg: cfg,
-                pcache: pcache,
-                istore: istore,
-                gstore: gstore,
-                scache: scache,
-                tv_limiter: tv_limiter,
-                tpl_cache: page.PageTemplateCache.new(),
-            })
+            let istore_for_prober = initial.istore.share()
+            let probe_results_for_metrics = initial.istore.probe_results.share()
+            let state = std.sync.Shared.new(move initial)
+            defer release_pulse_state(move state)
+            defer injector.release_probe_results_handle(move probe_results_for_metrics)
+            defer injector.InjectorStore.release(move istore_for_prober)
 
             let max_w = http.WorkerPool.max_workers()
             let workers: u64 = if max_w > 12u64 { 12u64 } else if max_w > 0u64 { max_w } else { 8u64 }
@@ -118,17 +109,15 @@ pub fn main() -> u8 {
             }
             let pool = http.WorkerPool.new(worker_cfg) catch {
                 _ => {
-                    log_json_err("worker_pool_error", "failed to start worker pool")
-                    injector.InjectorStore.release(move istore_for_prober)
-                    injector.release_probe_results_handle(move probe_results_for_metrics)
-                    release_pulse_state(move state)
+                    std.Log.error("worker_pool_error", [.Str("detail", "failed to start worker pool")])
                     return 1u8
                 }
             }
             defer http.WorkerPool.release(move pool)
 
             if info_enabled {
-                log_json_info("listen", "http://$listen_raw")
+                let detail = "http://$listen_raw"
+                std.Log.info("listen", [.Str("detail", detail)])
             }
 
             let opts = http.ServeOptions {
@@ -144,10 +133,8 @@ pub fn main() -> u8 {
 
             let sig_watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term]) catch {
                 e => {
-                    log_json_err("signals_error", "$e")
-                    injector.InjectorStore.release(move istore_for_prober)
-                    injector.release_probe_results_handle(move probe_results_for_metrics)
-                    release_pulse_state(move state)
+                    let detail = "$e"
+                    std.Log.error("signals_error", [.Str("detail", detail)])
                     return 1u8
                 }
             }
@@ -186,8 +173,11 @@ pub fn main() -> u8 {
                             }
                         }
                         http.serve_exchange(listen_port, opts) catch {
-                            std.sys.IoError { path, kind } => log_json_err("server_io_error", path),
-                            e => log_json_err("route_conflict", "$e"),
+                            std.sys.IoError { path, kind } => std.Log.error("server_io_error", [.Str("detail", path)]),
+                            e => {
+                                let detail = "$e"
+                                std.Log.error("route_conflict", [.Str("detail", detail)])
+                            },
                         }
                         std.sync.Shared.with(stop_flag) { sf =>
                             std.sync.WaitFlag.notify_all(sf)
@@ -201,12 +191,9 @@ pub fn main() -> u8 {
                 release_pulse_state(move state_for_workers)
             }
             std.sys.Signals.close(move sig_watcher) ?? ()
-            injector.InjectorStore.release(move istore_for_prober)
-            injector.release_probe_results_handle(move probe_results_for_metrics)
             std.sync.Shared.release_with(move stop_flag) { move sf =>
                 std.sync.WaitFlag.close(move sf)
             }
-            release_pulse_state(move state)
         }
         0u8
     }

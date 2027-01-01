@@ -224,11 +224,6 @@ priv fn is_http_panel_url(url: str) -> bool {
     netutil.ascii_lower(url).starts_with("http://")
 }
 
-priv fn log_panel_err(event: str, detail: str) needs { std.sys.Stdio } {
-    let line = "{\"level\":\"error\",\"event\":${std.json.encode(event)},\"detail\":${std.json.encode(detail)}}"
-    std.sys.Stdio.eprintln(line)
-}
-
 priv fn build_panel_auth_get(cfg: config.Config, path: str, max_bytes: u64) -> http.ClientRequest fails { PanelError } {
     let url = "${cfg.remnawave_url}${path}"
     let hdrs = http.ClientHeaders.new()
@@ -679,14 +674,14 @@ priv fn PanelCache.get_user_shared(
     pc: PanelCache,
     short_uuid: str,
     now_ns: u64,
-) -> Option<std.sync.Shared<UserDetails>> needs { http.Client, std.sys.Stdio } {
+) -> Option<std.sync.Shared<UserDetails>> needs { http.Client, std.Log } {
     let cfg_sh = pc.cfg.share()
     let su_c = short_uuid.clone()
     let res = pc.users.get(short_uuid.clone(), now_ns, { _k =>
         std.sync.Shared.with(cfg_sh) { c =>
             let u = panel_fetch_user_details(c, su_c.clone()) catch {
                 e => {
-                    log_panel_err("panel_user_fetch_error", e.message)
+                    std.Log.error("panel_user_fetch_error", [.Str("detail", e.message)])
                     return std.Result.Err(e)
                 }
             }
@@ -709,7 +704,7 @@ priv fn PanelCache.get_user_metadata_shared(
     pc: PanelCache,
     user_id: i64,
     now_ns: u64,
-) -> Option<std.sync.Shared<LinkedIds>> needs { http.Client, std.sys.Random, std.sys.Stdio } {
+) -> Option<std.sync.Shared<LinkedIds>> needs { http.Client, std.sys.Random, std.Log } {
     if user_id <= 0i64 {
         return .None
     }
@@ -719,7 +714,8 @@ priv fn PanelCache.get_user_metadata_shared(
         std.sync.Shared.with(cfg_sh) { c =>
             let meta = panel_fetch_linked_ids(c, user_id) catch {
                 e => {
-                    log_panel_err("panel_user_metadata_error", "user_id=$user_id: ${e.message}")
+                    let detail = "user_id=$user_id: ${e.message}"
+                    std.Log.error("panel_user_metadata_error", [.Str("detail", detail)])
                     return std.Result.Err(e)
                 }
             }
@@ -744,7 +740,7 @@ pub fn PanelCache.check_user_access(
     needed_squads: [str],
     need_trust: bool,
     now_ns: u64,
-) -> UserAccessInfo needs { http.Client, std.sys.Random, std.sys.Stdio } {
+) -> UserAccessInfo needs { http.Client, std.sys.Random, std.Log } {
     let empty = UserAccessInfo { matched_squads: [], trust_code: "", trust_level: 0i64, linked_ids: .None }
     let .Some(u_sh) = pc.get_user_shared(short_uuid, now_ns) else {
         return empty
@@ -805,7 +801,7 @@ pub fn PanelCache.check_user_id_hwid_block(
     user_id: i64,
     hwid: str,
     now_ns: u64,
-) -> HwidBlockCheck needs { http.Client, std.sys.Random, std.sys.Stdio } {
+) -> HwidBlockCheck needs { http.Client, std.sys.Random, std.Log } {
     if user_id <= 0i64 || hwid.trim().is_empty() {
         return HwidBlockCheck.Allowed
     }
@@ -830,7 +826,7 @@ pub fn PanelCache.check_primary_hwid_and_linked(
     short_uuid: str,
     hwid: str,
     now_ns: u64,
-) -> PrimaryHwidCheck needs { http.Client, std.sys.Random, std.sys.Stdio } {
+) -> PrimaryHwidCheck needs { http.Client, std.sys.Random, std.Log } {
     if hwid.trim().is_empty() {
         return PrimaryHwidCheck { blocked: false, linked_ids: .None, metadata_ok: true }
     }
@@ -858,7 +854,7 @@ pub fn PanelCache.check_primary_hwid_and_linked(
     PrimaryHwidCheck { blocked: blocked, linked_ids: linked, metadata_ok: true }
 }
 
-pub fn PanelCache.get_user_details(pc: PanelCache, _cfg: config.Config, short_uuid: str, now_ns: u64) -> Option<UserDetails> needs { http.Client, std.sys.Random, std.sys.Stdio } {
+pub fn PanelCache.get_user_details(pc: PanelCache, _cfg: config.Config, short_uuid: str, now_ns: u64) -> Option<UserDetails> needs { http.Client, std.sys.Random, std.Log } {
     let .Some(u_sh) = pc.get_user_shared(short_uuid, now_ns) else {
         return .None
     }
@@ -878,7 +874,7 @@ pub fn PanelCache.get_user_details(pc: PanelCache, _cfg: config.Config, short_uu
     .Some(out)
 }
 
-pub fn PanelCache.get_linked_ids(pc: PanelCache, _cfg: config.Config, user_id: i64, now_ns: u64) -> Vec<i64> needs { http.Client, std.sys.Random, std.sys.Stdio } {
+pub fn PanelCache.get_linked_ids(pc: PanelCache, _cfg: config.Config, user_id: i64, now_ns: u64) -> Vec<i64> needs { http.Client, std.sys.Random, std.Log } {
     let .Some(m_sh) = pc.get_user_metadata_shared(user_id, now_ns) else {
         return []
     }

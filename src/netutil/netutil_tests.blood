@@ -41,7 +41,7 @@ test "url_path_escape_encodes_one_component" {
     assert url_path_escape("a/b +%?#я") == "a%2Fb%20%2B%25%3F%23%D1%8F"
 }
 
-test "ascii_lower_fast_path_and_conversion" {
+test "ascii_lower_only_folds_ascii_letters" {
     assert ascii_lower("") == ""
     assert ascii_lower("already-lower-123_/:.") == "already-lower-123_/:."
     assert ascii_lower("привет-lower-42") == "привет-lower-42"
@@ -50,6 +50,18 @@ test "ascii_lower_fast_path_and_conversion" {
     assert ascii_lower("prefix-End") == "prefix-end"
     assert ascii_lower("Start-suffix") == "start-suffix"
     assert ascii_lower("Mixed_UTF8_Привет_XYZ") == "mixed_utf8_Привет_xyz"
+    assert ascii_lower("@AZ[Ü]0123456789/Content-Type") == "@az[Ü]0123456789/content-type"
+}
+
+test "ascii_eq_ignore_case_matches_headers_without_unicode_folding" {
+    assert ascii_eq_ignore_case("", "")
+    assert !ascii_eq_ignore_case("x-hwid", "x-hwid-2")
+    assert ascii_eq_ignore_case("Content-Type", "content-type")
+    assert ascii_eq_ignore_case("Subscription-UserInfo", "subscription-userinfo")
+    assert !ascii_eq_ignore_case("Subscription-UserInfo", "subscription-userinf0")
+    assert ascii_eq_ignore_case("Привет-X", "Привет-x")
+    assert !ascii_eq_ignore_case("Привет-X", "привет-x")
+    assert !ascii_eq_ignore_case("[Header]", "{header}")
 }
 
 test "bytes_find_crlfcrlf_from_incremental_boundaries" {

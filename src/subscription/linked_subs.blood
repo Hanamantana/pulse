@@ -22,14 +22,14 @@ pub fn resolve_linked_subs_spec(spec: injector.InjectorSpec, legacy_env: bool) -
     injector.LinkedSubsSpec.default_disabled()
 }
 
-pub fn is_format_enabled_for_linked(kind: CoreKind, spec: injector.LinkedSubsSpec) -> bool {
+pub fn is_format_enabled_for_linked(doc: ClassifiedDoc, spec: injector.LinkedSubsSpec) -> bool {
     if !spec.enabled {
         return false
     }
-    match kind {
-        .Xray => spec.xray_hosts || spec.xray_outbounds,
-        .Mihomo => spec.mihomo_enabled,
-        .SingBox => spec.singbox_enabled,
+    match doc {
+        .Xray(_) => spec.xray_hosts || spec.xray_outbounds,
+        .Mihomo(_) => spec.mihomo_enabled,
+        .SingBox(_) => spec.singbox_enabled,
         .Opaque => spec.base64_enabled,
     }
 }
@@ -1268,12 +1268,12 @@ pub fn merge_linked_doc_with_spec(
     if !spec.enabled || linked_inputs.len == 0u64 {
         return ([], false)
     }
-    match primary_doc.kind {
-        .Xray => {
+    match move primary_doc {
+        .Xray(items) => {
             if !spec.xray_hosts && !spec.xray_outbounds {
                 return ([], false)
             }
-            let .Some(proot) = move primary_doc.json else { return ([], false) }
+            let proot = codec.JsonVal.Arr(move items)
             let ldocs: Vec<(codec.JsonVal, str)> = []
             for li in linked_inputs {
                 let ld = codec.json_parse(li.body.view_of()) catch { codec.JsonParseError { .. } => continue }
@@ -1289,19 +1289,15 @@ pub fn merge_linked_doc_with_spec(
             }
             ([], false)
         },
-        .Mihomo => {
+        .Mihomo(fields) => {
             if !spec.mihomo_enabled {
                 return ([], false)
             }
-            let .Some(proot) = move primary_doc.json else { return ([], false) }
+            let proot = codec.JsonVal.Obj(move fields)
             let ldocs: Vec<(codec.JsonVal, str)> = []
             for li in linked_inputs {
-                let lc = classify_body(li.body.view_of())
-                if lc.kind is .Mihomo {
-                    if lc.json is .Some(lj) {
-                        ldocs.push((move lj, li.traffic_left_suffix.clone()))
-                    }
-                }
+                let .Mihomo(child) = classify_body(li.body.view_of()) else { continue }
+                ldocs.push((codec.JsonVal.Obj(move child), li.traffic_left_suffix.clone()))
             }
             if ldocs.len() == 0u64 { return ([], false) }
             let (merged, ch) = merge_mihomo_linked_with_spec(move proot, ldocs.view_of(), spec, drop_anchors, replace_anchors)
@@ -1313,19 +1309,15 @@ pub fn merge_linked_doc_with_spec(
             }
             ([], false)
         },
-        .SingBox => {
+        .SingBox(fields) => {
             if !spec.singbox_enabled {
                 return ([], false)
             }
-            let .Some(proot) = move primary_doc.json else { return ([], false) }
+            let proot = codec.JsonVal.Obj(move fields)
             let ldocs: Vec<(codec.JsonVal, str)> = []
             for li in linked_inputs {
-                let lc = classify_body(li.body.view_of())
-                if lc.kind is .SingBox {
-                    if lc.json is .Some(lj) {
-                        ldocs.push((move lj, li.traffic_left_suffix.clone()))
-                    }
-                }
+                let .SingBox(child) = classify_body(li.body.view_of()) else { continue }
+                ldocs.push((codec.JsonVal.Obj(move child), li.traffic_left_suffix.clone()))
             }
             if ldocs.len() == 0u64 { return ([], false) }
             let (merged, ch) = merge_singbox_linked_with_spec(move proot, ldocs.view_of(), spec, drop_anchors, replace_anchors)

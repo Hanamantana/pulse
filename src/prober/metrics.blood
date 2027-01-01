@@ -185,7 +185,7 @@ pub fn run_metrics_server(
     info_enabled: bool,
     move probe_results: std.sync.Shared<std.sync.Mutex<Vec<injector.ProbeSourceResult>>>,
     move stop_sh: std.sync.Shared<std.sync.WaitFlag>,
-) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+) needs { std.sys.Net, std.sys.Clock, std.Log } {
     let addr = std.sys.SocketAddr.V4 {
         ip: std.sys.Ipv4Addr.from_bits(ip),
         port: port,
@@ -203,7 +203,7 @@ pub fn run_metrics_server(
     match move listener_res {
         std.Result.Err(e) => {
             let err_s = "$e"
-            std.sys.Stdio.eprintln("{\"level\":\"error\",\"event\":\"metrics_listen_error\",\"addr\":${std.json.encode(listen_raw)},\"detail\":${std.json.encode(err_s)}}")
+            std.Log.error("metrics_listen_error", [.Str("addr", listen_raw), .Str("detail", err_s)])
             injector.release_probe_results_handle(move probe_results)
             std.sync.Shared.release(move stop_sh)
             return
@@ -212,7 +212,7 @@ pub fn run_metrics_server(
             std.sys.Net.set_nonblocking(listener, true) ?? ()
             if info_enabled {
                 let url_s = "http://${listen_raw}/metrics"
-                std.sys.Stdio.eprintln("{\"level\":\"info\",\"event\":\"metrics_listen\",\"detail\":${std.json.encode(url_s)}}")
+                std.Log.info("metrics_listen", [.Str("detail", url_s)])
             }
             loop {
                 let stopped = std.sync.Shared.with(stop_sh) { sf => sf.is_set() }

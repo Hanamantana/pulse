@@ -123,7 +123,7 @@ priv fn count_requests_containing(reqs: [http.ClientRequest], needle: str) -> u6
 }
 
 test "blocked_hwids_refreshes_after_short_ttl_without_stale" {
-    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+    provide { std.sys.Host, std.Log.Null, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let user_json = "{\"response\":{\"id\":42,\"shortUuid\":\"sub-1\",\"status\":\"ACTIVE\",\"activeInternalSquads\":[{\"uuid\":\"sq-1\"}]}}"
         http.ClientStubCtrl.on_get("/api/users/by-short-uuid/sub-1", 200u16, user_json)
         http.ClientStubCtrl.on_get("/api/metadata/user/42", 200u16, "{\"response\":{\"metadata\":{\"blocked_hwids\":[]}}}")
@@ -158,7 +158,7 @@ test "blocked_hwids_refreshes_after_short_ttl_without_stale" {
 }
 
 test "blocked_hwids_does_not_cache_metadata_fetch_errors" {
-    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+    provide { std.sys.Host, std.Log.Sim, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let user2_json = "{\"response\":{\"id\":77,\"shortUuid\":\"sub-2\",\"status\":\"ACTIVE\",\"activeInternalSquads\":[]}}"
         http.ClientStubCtrl.on_get("/api/users/by-short-uuid/sub-2", 200u16, user2_json)
         http.ClientStubCtrl.on_get("/api/metadata/user/77", 500u16, "internal error")
@@ -169,6 +169,10 @@ test "blocked_hwids_does_not_cache_metadata_fetch_errors" {
         // HTTP 500 on metadata must fail open for this request without caching empty blocked_hwids.
         let http_error = pc.check_primary_hwid_and_linked("sub-2", "E8B8-71B2", t0)
         assert !http_error.metadata_ok && !http_error.blocked
+        let errors = std.sim.Log.events()
+        assert errors.len() == 1u64
+        assert errors[0u64].level is .Error
+        assert errors[0u64].msg == "panel_user_metadata_error"
 
         // Immediately after recovery (1ms later), the next request must retry metadata and block.
         http.ClientStubCtrl.clear_routes()
@@ -198,7 +202,7 @@ test "blocked_hwids_does_not_cache_metadata_fetch_errors" {
 }
 
 test "check_user_access_and_hwid_check_share_user_and_metadata_caches" {
-    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+    provide { std.sys.Host, std.Log.Null, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let user_json = "{\"response\":{\"id\":91,\"shortUuid\":\"sub-share\",\"status\":\"ACTIVE\",\"activeInternalSquads\":[{\"uuid\":\"sq-a\"}]}}"
         let meta_json = "{\"response\":{\"metadata\":{\"rwp_trust\":\"trusted\",\"rwp_trust_level\":3,\"linked_subs\":[101],\"blocked_hwids\":[\"BAD-1\"]}}}"
         http.ClientStubCtrl.on_get("/api/users/by-short-uuid/sub-share", 200u16, user_json)
@@ -408,7 +412,7 @@ priv fn bind_test_listener() -> Option<(std.os.Fd, u16)> needs { std.sys.Net } {
 }
 
 test "primary_hwid_and_pool_auth_get_with_strict_forwarded_proto_panel" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks } {
         let .Some((listener, bound_port)) = bind_test_listener() else {
             assert false
             return ()
