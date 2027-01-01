@@ -2,13 +2,13 @@
 
 FROM debian:trixie-slim AS builder
 
-ARG BLOOD_VERSION=0.0.28
-ARG BLOOD_SHA256_X86_64=6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
-ARG BLOOD_SHA256_ARM64=657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce
+ARG BLOOD_VERSION=0.0.30
+ARG BLOOD_SHA256_X86_64=634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab
+ARG BLOOD_SHA256_ARM64=db755c912a1de54152ba1cb7bebcc0cf7266356416df4f29e650df3bae96a387
 ARG TARGETARCH
 
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates clang curl git libc6-dev lld \
+ && apt-get install -y --no-install-recommends ca-certificates clang-19 curl git libc6-dev lld-19 \
  && rm -rf /var/lib/apt/lists/*
 
 # Official Blood installer verifies the pinned archive SHA-256 before extracting it.
@@ -26,7 +26,7 @@ RUN set -eu; \
     sh /tmp/install.sh --version "${BLOOD_VERSION}" --root /opt/blood --archive "/tmp/${archive}" --checksums /tmp/SHA256SUMS.txt; \
     rm -f /tmp/install.sh "/tmp/${archive}" /tmp/SHA256SUMS.txt
 
-ENV PATH=/opt/blood/bin:$PATH \
+ENV PATH=/opt/blood/bin:/usr/lib/llvm-19/bin:$PATH \
     BLOOD_HOME=/opt/blood
 
 WORKDIR /src
@@ -38,7 +38,7 @@ COPY src ./src
 
 # BLOOD_CPU=generic keeps the binary portable across older x86-64 hosts.
 RUN --mount=type=cache,id=pulse-blood-cache,target=/src/.blood \
-    BLOOD_CPU=generic blood build --release --opt 3 --lto thin -o /out/pulse
+    BLOOD_CPU=generic blood --frozen build --release --opt 3 --lto thin -o /out/pulse
 
 COPY templates ./templates
 RUN find templates -type d -exec chmod 0755 {} + \

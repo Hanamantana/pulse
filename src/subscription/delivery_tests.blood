@@ -1,5 +1,17 @@
 namespace subscription;
 
+test "mihomo_yaml_requires_one_document" {
+    let single = "proxies:\n  - name: edge\n    type: direct\n"
+    assert classify_body(single).kind is .Mihomo
+    let payload = injector.parse_sub_body_to_payload(single, "", 0u64)
+    assert payload.mihomo_names.len() == 1u64
+    assert payload.mihomo_names[0u64] is .Str("edge")
+
+    let multiple = "${single}---\nproxies: []\n"
+    assert classify_body(multiple).kind is .Opaque
+    assert injector.parse_sub_body_to_payload(multiple, "", 0u64).mihomo_names.is_empty()
+}
+
 test "xray_template_only_for_append_with_xray_outbounds" {
     provide { std.sys.Host } {
         let yaml = """

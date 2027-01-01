@@ -707,7 +707,7 @@ pub fn parse_sub_body_to_payload(body: [u8], tag_prefix: str, max_nodes: u64) ->
     }
 
     if trimmed.contains("proxies:") {
-        let ydoc_opt: Option<yaml.Doc> = (try yaml.parse_bytes(tb.view_of())).ok()
+        let ydoc_opt: Option<yaml.Doc> = (try yaml.Doc.parse(tb.view_of())).ok()
         if ydoc_opt is .Some(ydoc) {
             if codec.yaml_to_jsonval(ydoc) is .Some(.Obj(fields)) {
                 if codec.json_obj_get(fields.view_of(), "proxies") is .Some(.Arr(plist)) {

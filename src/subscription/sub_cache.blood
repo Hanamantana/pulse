@@ -191,15 +191,6 @@ priv fn lookup_cached_entry(sc: SubCache, key: str, now_ns: u64) -> SubCacheLook
     SubCacheLookup.Stale(move entry)
 }
 
-pub fn SubCache.try_serve(
-    sc: SubCache,
-    key: str,
-    mode: CachedBodyMode,
-    now_ns: u64,
-) -> SubCacheServe {
-    sc.try_serve_with_blocked_tag(key, mode, .None, now_ns)
-}
-
 pub fn SubCache.try_serve_with_blocked_tag(
     sc: SubCache,
     key: str,
@@ -264,17 +255,6 @@ priv fn serve_stale(
         return .None
     }
     .Some(build_cached_response(move entry, .Plain, "STALE"))
-}
-
-pub fn SubCache.put(
-    sc: SubCache,
-    key: str,
-    move content_type: str,
-    move headers: str,
-    raw_body: [u8],
-    now_ns: u64,
-) {
-    sc.put_with_blocked_tag(key, move content_type, move headers, raw_body, "", now_ns)
 }
 
 pub fn SubCache.put_with_blocked_tag(

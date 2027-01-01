@@ -76,7 +76,7 @@ pub fn classify_body(body: [u8]) -> ClassifiedDoc {
     if !bytes_has_subslice(body, "proxies:") && !bytes_has_subslice(body, "proxy-groups:") && !bytes_has_subslice(body, "proxy-providers:") {
         return ClassifiedDoc { kind: .Opaque, json: .None }
     }
-    let ydoc = yaml.parse_bytes(body) catch {
+    let ydoc = yaml.Doc.parse(body) catch {
         yaml.Error { .. } => return ClassifiedDoc { kind: .Opaque, json: .None }
     }
     let .Some(jval) = codec.yaml_to_jsonval(ydoc) else {
@@ -363,14 +363,7 @@ pub fn deliver_subscription(
                     if is_format_enabled_for_linked(primary_doc.kind, linked_spec) {
                         let child_inputs: Vec<LinkedSubInput> = []
                         for cid in linked_ids {
-                            let child_skipped = false
-                            for sid in skipped_child_ids {
-                                if sid == cid {
-                                    child_skipped = true
-                                    break
-                                }
-                            }
-                            if child_skipped {
+                            if skipped_child_ids.contains(cid) {
                                 continue
                             }
                             if !cfg.remnawave_token.is_empty() && !req_hwid.is_empty() {

@@ -161,21 +161,7 @@ priv fn hex_nibble(c: u8) -> Option<u8> {
 }
 
 pub fn url_path_escape(s: str) -> str {
-    let raw = std.bytes.of_str(s)
-    let out = std.bytes.Bytes.with_capacity(raw.len())
-    let hex = b"0123456789ABCDEF"
-    for i in 0u64..raw.len() {
-        let c = raw[i]
-        let unreserved = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~'
-        if unreserved {
-            out.push_byte(c)
-        } else {
-            out.push_byte('%')
-            out.push_byte(hex[(c >> 4u8).to_u64()])
-            out.push_byte(hex[(c & 0x0fu8).to_u64()])
-        }
-    }
-    out.to_str() catch { std.Malformed { .. } => s.clone() }
+    std.enc.percent_encode(s, .Component)
 }
 
 @derive(Copy, std.Eq)

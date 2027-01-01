@@ -17,5 +17,5 @@ Package {
     grants: [
         Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
     ]
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
 }

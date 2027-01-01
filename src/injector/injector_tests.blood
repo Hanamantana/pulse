@@ -110,7 +110,7 @@ proxy-groups:
       - "Reserve Host"
       - "WARP"
 """
-        let ydoc = yaml.parse_bytes(std.bytes.of_str(mh_raw).view_of())?
+        let ydoc = yaml.Doc.parse(mh_raw)?
         let .Some(mh_root) = codec.yaml_to_jsonval(ydoc) else { assert false }
 
         let .Some(priv_src) = spec.find_source("priv_pool") else { assert false }
