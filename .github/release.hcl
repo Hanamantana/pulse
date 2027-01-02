@@ -18,7 +18,7 @@ target "_image" {
   output    = ["type=registry"]
   labels = {
     "org.opencontainers.image.source"   = "https://github.com/${GITHUB_REPOSITORY}"
-    "org.opencontainers.image.licenses" = "MIT"
+    "org.opencontainers.image.licenses" = "AGPL-3.0"
   }
 }
 
